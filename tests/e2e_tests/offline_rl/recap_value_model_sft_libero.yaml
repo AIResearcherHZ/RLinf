@@ -1,4 +1,4 @@
-# Usage: bash tests/e2e_tests/offline_rl/run_recap_value_model_sft.sh recap_value_model_sft_libero
+# Usage: rlinf train tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml
 
 defaults:
   - model/recap_value_model@actor.model
@@ -18,12 +18,13 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: offline_rl/recap
   task_type: sft
   logger:
     log_path: "/workspace/results/libero_sft_value"
     project_name: rlinf
     experiment_name: "libero_sft_value"
-    logger_backends: ["tensorboard"]
+    logger_backends: null
 
   max_epochs: -1
   max_steps: 1

@@ -1,6 +1,6 @@
 defaults:
-  - model/pi0_5_rlinf@actor.model
-  - hybrid_engines/fsdp@actor.fsdp_config
+  - model/pi0_5@actor.model
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
   - override hydra/job_logging: stdout
 
 hydra:
@@ -16,6 +16,7 @@ cluster:
     actor: 0-1
 
 runner:
+  type: sft/vla
   task_type: sft
   logger:
     log_path: "../results"
@@ -24,7 +25,7 @@ runner:
     logger_backends: null
 
   max_epochs: -1
-  max_steps: 2
+  max_steps: 1
   val_check_interval: -1
   save_interval: -1
 
@@ -43,12 +44,16 @@ actor:
   model:
     precision: fp32
     model_path: "/workspace/dataset/pi05_base/"
-    model_type: "openpi_rlinf"
+    model_type: "openpi"
     num_action_chunks: 10
     action_dim: 8
     add_value_head: False
     num_steps: 5
+    prefix:
+      pool: rlt_token
+      image_only: false
     openpi:
+      embed_dtype: bf16
       task: sft
       config_name: "pi05_rlt_maniskill_joint"
       num_images_in_input: 2
@@ -72,7 +77,6 @@ actor:
       rlt_num_heads: 8
       rlt_mlp_ratio: 4.0
       rlt_encoder_type: "append_self_attention"
-      rlt_image_only: False
       rlt_use_mask: True
 
     openpi_data:
@@ -97,8 +101,14 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
-    use_orig_params: False
+    use_orig_params: True
     gradient_checkpointing: False
+    wrappers:
+      rlt_features:
+        module_names: [rlt_module]
+        wrap_mode: subtree
+    mixed_precision_rules:
+      rlt_features: fp32
     mixed_precision:
       param_dtype: bf16
       reduce_dtype: fp32

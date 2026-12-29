@@ -19,12 +19,13 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied/async
   task_type: embodied
   logger:
     log_path: /workspace/results/maniskill_async_ppo_openpi
     project_name: rlinf
     experiment_name: "ci-test"
-    logger_backends: ["tensorboard"]
+    logger_backends: null
 
   max_epochs: 1
   max_steps: -1
@@ -68,8 +69,8 @@ env:
     total_num_envs: 4
     auto_reset: True
     use_fixed_reset_state_ids: False
-    max_episode_steps: 20
-    max_steps_per_rollout_epoch: 20
+    max_episode_steps: 10
+    max_steps_per_rollout_epoch: 10
     init_params:
       use_multiple_plates: False
     video_cfg:
@@ -92,7 +93,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   recompute_logprobs: False
   enable_offload: False
   pipeline_stage_num: 1
@@ -103,6 +104,7 @@ rollout:
 actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
+  sync_weight_no_wait: True
   micro_batch_size: 4
   global_batch_size: 8
   seed: 0
@@ -118,6 +120,7 @@ actor:
     num_steps: 4
     add_value_head: True
     openpi:
+      task: rl
       config_name: "pi05_maniskill"
       num_images_in_input: 1
       noise_level: 0.5

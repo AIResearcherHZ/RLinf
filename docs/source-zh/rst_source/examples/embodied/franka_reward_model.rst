@@ -1,249 +1,367 @@
-在 Franka 上使用 Reward Model
-================================================
-
-.. |huggingface| image:: /_static/svg/hf-logo.svg
-   :width: 16px
-   :height: 16px
-   :class: inline-icon
+Franka 奖励模型
+===============
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/franka_reward_model.jpg
    :align: center
    :width: 80%
 
-   Franka reward-model 流程，用于采集标注帧并训练视觉成功判别器。
-
-为 Franka 真机流程加入学习得到的视觉 reward model。你将采集标注帧，训练 ResNet reward model，并让环境用模型预测来判定成功与重置。
+   Franka 奖励模型闭环：采集带标注的真机数据，训练奖励模型，并在真机 RL 中由其提供奖励信号。
 
 概览
-----------------------------------------
+----
 
-将训练后的 reward model 用作 Franka 真机任务的成功信号。
+在 Franka 真机异步 RLPD 训练中，用学习得到的奖励模型替代手写成功规则。本页支持两种模型：用于视觉上明确成功状态的 ResNet 逐帧分类器，以及提供 5 帧滑动窗口稠密进度引导的 Qwen3-VL-4B（LoRA）动作趋势判别模型；两者的数据标注格式不同，采集前先选定其一。
 
 .. grid:: 2 4 4 4
    :gutter: 2
 
-   .. grid-item-card:: 模型
+   .. grid-item-card:: 机器人
       :text-align: center
 
-      CNN policy · ResNet reward model
+      Franka Emika Panda（Franky）
 
-   .. grid-item-card:: 算法
+   .. grid-item-card:: 传感器与遥操作
       :text-align: center
 
-      SAC/RLPD · reward-model inference
+      单 / 双 RealSense · SpaceMouse · 键盘
 
-   .. grid-item-card:: 任务
+   .. grid-item-card:: 流程
       :text-align: center
 
-      Charger · fixed-pose manipulation
+      数据采集与标注 → 训练奖励模型 → 在线 RLPD
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      Franka · cameras · keyboard labels
+      控制节点 + NVIDIA GPU 节点
 
-| **你将完成:** 采集专家示教 → 采集 reward 标注 → 预处理数据 → 训练 reward model → 启动真机 RL.
-| **前置条件:** :doc:`franka` 到数据采集步骤 · :doc:`Reward model 教程 <../../extending/reward_model>`.
-
-任务
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+奖励模型对比
+~~~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 24 24
+   :widths: 18 32 18 32
 
-   * - 任务
-     - 配置 / 入口
-     - 说明
-   * - Keyboard labels
-     - ``realworld_collect_dataset``
-     - 在实时遥操作中标注 success/failure 帧。
-   * - Fixed pose labels
-     - ``realworld_charger_sac_cnn_async_standalone_reward``
-     - 用目标位姿到达情况生成 reward-model 数据。
-   * - RL with reward model
-     - ``realworld_charger_sac_cnn_async_standalone_reward``
-     - 在 Franka env 中使用 reward-model 成功预测。
+   * - 类型
+     - 奖励信号
+     - 模型
+     - 适用场景
+   * - :ref:`ResNet <franka-resnet-reward-model>`
+     - 逐帧成功/失败概率，同时直接驱动环境复位。
+     - ResNet 图像分类器
+     - 任务成功状态在视觉上清晰明确，且便于标注成功/失败帧。
+   * - :ref:`Qwen VLM <franka-vlm-reward-model>`
+     - 5 帧滑动窗口的运动趋势得分，外加到达目标时的成功奖励。
+     - Qwen3-VL-4B（LoRA）
+     - 仅靠稀疏成功信号不足，需要朝目标的稠密进度引导。
 
 观测与动作
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 24
+   :widths: 24 76
 
    * - 字段
      - 说明
-   * - Observation
-     - policy 与 reward model 共用相机帧。
-   * - Action
-     - 与基础 Franka 真机环境相同的笛卡尔动作。
-   * - Reward
-     - reward-model 成功/失败预测替代手写成功信号。
-   * - Prompt
-     - 由配置决定，使用任务文本或固定目标位姿。
+   * - 观测
+     - policy 与奖励模型共用相机帧（ResNet 用腕部视角；Qwen VLM 用腕部 + 全局双视角）。
+   * - 动作
+     - 与基础 Franka 真机环境一致的 6 维笛卡尔动作。
+   * - 奖励
+     - 奖励模型输出（ResNet 模式下独立触发复位；Qwen VLM 模式下为趋势得分加 ``gt_success_bonus``）。
+   * - 提示词
+     - 按配置使用任务描述文本（VLM 趋势输入）或固定目标位姿。
 
-安装
-----------------------------------------
-请根据 :doc:`franka` 中 ``运行实验`` 的 ``数据采集`` 之前的章节，完成数据采集之前的全部工作。
+硬件与安全准备
+--------------
 
-数据采集
-----------------------------------------
+先按 :doc:`franka` 完成 Franka 主机准备（固件检查、实时内核、FCI 激活与 Ray 集群），并阅读 :doc:`../../extending/reward_model` 了解奖励模型通用流程。ResNet 方案需要单台 RealSense 相机与 SpaceMouse（方式一还需实体键盘）；Qwen VLM 方案需要双 RealSense 相机（``wrist_1`` 腕部近景与 ``global`` 全局视角）以及可运行 Qwen3-VL-4B LoRA 微调与 bf16 推理的 NVIDIA GPU（如 RTX 4090）。
 
-需要采集两类数据：（1）用于 demo buffer 的专家轨迹数据；（2）用于 reward model 训练和评估的数据。
+.. warning::
 
-专家轨迹数据采集
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   每次数据采集与真机 RL 均须由操作员全程监控并保持急停按钮触手可及。连接前清空工作区域并核对机械臂 IP、相机序列号与目标位姿。ResNet 模式开启 ``standalone_realworld: True`` 后由奖励模型直接触发环境复位，启动自主 RL 前请先离线评估精度，或按 :doc:`../../extending/reward_model` 用真机遥操作做在线推理验证。
 
-首先需要采集专家轨迹数据，该数据会在训练中事先存储在样本缓冲区（demo buffer）中。
-具体步骤同 :doc:`franka` 中 ``运行实验`` 的 ``数据采集`` 小节。
-注意确认，配置文件 ``examples/embodiment/config/realworld_collect_data.yaml`` 中
-``env`` 部分的 ``data_collection`` 已开启：
+.. _franka-resnet-reward-model:
+.. _franka-vlm-reward-model:
 
-.. code-block:: yaml
+安装与运行
+----------
 
-   env:
-     data_collection:
-       enabled: True
-       save_dir: ${runner.logger.log_path}/collected_data
-       export_format: "pickle"
-       only_success: True
+.. include:: _setup_common.rst
 
-Reward Model 数据集采集
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+.. tab-set::
 
-采集 reward model 训练和评估数据支持两种方式，详细说明请参考
-:doc:`../../extending/reward_model` 中的 **数据采集** 部分。
-两种方式的核心区别在于标注方式：方式一为手动键盘标注，适用于任意操作任务；
-方式二为基于位姿的自动标注，专为固定目标位姿的任务设计。
+   .. tab-item:: ResNet 奖励模型
 
-方式一：键盘标注（通用）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      **1. 安装依赖**
 
-此方式通过键盘在实时 episode 中手动标注每一帧，适用于任何操作任务。
-此方式将数据采集、标注和数据集生成整合为一次端到端运行，无需繁琐的离线预处理步骤。
+      在控制机与 GPU 节点安装 Franka 环境（主机准备见 :doc:`franka`）：
 
-**关键配置：**
+      .. code-block:: bash
 
-- ``runner.num_success_frames`` / ``runner.num_fail_frames`` — 目标采集帧数，两个阈值均达到时停止采集。
-- ``runner.val_split`` — 所有标注帧中用于验证集的比例。
-- ``runner.fail_success_ratio`` — 训练集后处理阶段失败帧下采样比例。
-- ``env.eval.keyboard_reward_wrapper`` — 设为 ``single_stage`` 以启用键盘标注界面。
-- ``env.eval.use_spacemouse`` — 是否使用 SpaceMouse 进行遥操作。
-- ``env.eval.override_cfg.target_ee_pose`` — 任务的目标末端执行器位姿。
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
-**启动命令：**
+      **2. 采集专家演示与奖励标注数据**
 
-.. code-block:: bash
+      先按 :doc:`franka` 采集 RLPD demo buffer 所需的专家轨迹，确认 ``examples/embodiment/config/realworld_collect_data.yaml`` 中 ``env.eval.data_collection`` 已开启且 ``export_format: [replay_buffer, pickle_episode]``、``only_success: True``。
 
-   bash examples/reward/realworld_collect_process_dataset.sh realworld_collect_dataset
+      接着任选以下一种方式采集奖励模型数据集（完整参数见 :doc:`../../extending/reward_model`）：
 
-**按键说明：**
+      - **方式一：键盘标注（通用任务）**：遥操作过程中按 ``c``\ （成功）和 ``a``\ （失败）逐帧标注；达到目标帧数后自动停止并直接导出 ``train.pt`` 与 ``val.pt``：
 
-- ``c`` — 将当前帧标注为成功。
-- ``a`` — 将当前帧标注为失败。
+        .. code-block:: bash
 
-达到目标帧数后，脚本自动停止、划分数据并保存 ``train.pt`` / ``val.pt`` 文件。
-详细配置说明及完整示例请参见 :doc:`../../extending/reward_model` 中的方式一。
+           rlinf collect realworld_collect_dataset
 
-方式二：固定位姿（目标驱动）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      - **方式二：固定位姿标注（目标驱动）**：数据采集时将 ``env.eval.override_cfg.success_hold_steps`` 设为 ``20``\ （缓慢移动获取多样失败帧，到达目标位姿后小幅微调获取多样成功帧），再将 ``.pkl`` 轨迹预处理为 ``train.pt`` 与 ``val.pt``：
 
-此方式专为固定目标位姿的任务设计，无需手动键盘标注，episode 会根据机器人是否到达
-配置的 ``target_ee_pose`` 自动驱动成功/失败判定。
-可以设置 ``success_hold_steps``，要求机器人在目标位姿保持一定步数后才判定为成功，
-有助于采集更多样的成功样本。
-此方式采用简化的两步式流程。
+        .. code-block:: bash
 
-**步骤 1：固定位姿 Reward 数据采集**
+           python -m examples.reward.preprocess_reward_dataset \
+               --raw-data-path logs/xxx/pickle_episode \
+               --output-dir logs/xxx/processed_reward_data \
+               --fail-success-ratio 3
 
-在上述专家轨迹采集的基础上，将配置中的 ``success_hold_steps`` 字段增大：
+      **3. 训练 ResNet 奖励模型**
 
-.. code-block:: yaml
+      按 :doc:`../../extending/reward_model` 使用 ``rlinf train reward_training`` 训练分类器（真机数据建议将 ``runner.early_stop.min_delta`` 调低至 ``1e-6``）。训练完成后也可按该文档先在 SpaceMouse 遥操作下做在线推理验证。
 
-   env:
-     eval:
-       override_cfg:
-         success_hold_steps: 20
+      **4. 启动真机 RL**
 
-采集技巧：
+      在 ``examples/embodiment/config/realworld_charger_sac_cnn_async_standalone_reward.yaml`` 中按 :doc:`franka` 配好集群与机械臂参数，将 ``reward.model.model_path`` 指向训练好的 ResNet 权重，在 Ray head 节点启动训练：
 
-- 请尽量缓慢移动机械臂，以便获得更多样的失败样本。
-- 在到达目标位姿时，在保持目标位姿的前提下进行小范围移动，以便获得更多样的成功样本。
+      .. code-block:: yaml
 
-**步骤 2：预处理为 Reward Dataset**
+         reward:
+           use_reward_model: True
+           standalone_realworld: True
+           reward_threshold: 0.8
+           model:
+             model_path: /path/to/reward_model_checkpoint
+             model_type: "resnet"
 
-采集好的 ``.pkl`` episode 通过 ``preprocess_reward_dataset.py`` 转换为 ``train.pt`` / ``val.pt``，
-建议将 ``fail-success-ratio`` 调高至 ``3``：
+      .. code-block:: bash
 
-.. code-block:: bash
+         rlinf train realworld_charger_sac_cnn_async_standalone_reward
 
-   python examples/reward/preprocess_reward_dataset.py \
-       --raw-data-path logs/xxx/collected_data \
-       --output-dir logs/xxx/processed_reward_data \
-       --fail-success-ratio 3
+      .. dropdown:: 进阶配置（可选）
 
-生成的 ``.pt`` 文件符合 ``RewardDatasetPayload`` 约定的标准格式，包含 ``images``、
-``labels``（1 = 成功，0 = 失败）和 ``metadata``。
-详细说明及完整示例请参见 :doc:`../../extending/reward_model` 中的方式二。
+         **专家数据导出与早停设置**
 
-Reward Model 训练
-----------------------------------------
-本步骤同 :doc:`../../extending/reward_model` 中的 ``2. Reward Model 训练`` 部分。
+         .. code-block:: yaml
 
-特别的，在真实世界场景中，建议降低 ``early_stop`` 的 ``min_delta``，例如：
+            # 在 realworld_collect_data.yaml 中
+            env:
+              eval:
+                data_collection:
+                  enabled: True
+                  save_dir: ${runner.logger.log_path}
+                  export_format: [replay_buffer, pickle_episode]
+                  only_success: True
 
-.. code-block:: yaml
+            # 在奖励模型训练配置中（真机推荐）
+            runner:
+              early_stop:
+                min_delta: 1e-6
 
-  runner:
-    early_stop
-      min_delta: 1e-6
+         **键盘标注关键配置（``realworld_collect_dataset``）**
 
-如需在真机遥操作中进行在线 reward model 推理（SpaceMouse + GPU 节点，无需 RL 训练循环），
-请参考 :doc:`../../extending/reward_model` 中的 **真机遥操作 + 在线 Reward Model 推理** 部分。
+         - ``runner.num_success_frames`` / ``runner.num_fail_frames``：成功与失败目标帧数，同时达标后停止采集。
+         - ``runner.val_split``：验证集划分比例；``runner.fail_success_ratio``：训练集失败帧下采样比例。
+         - ``env.eval.keyboard_reward_wrapper: single_stage``：开启 ``c`` / ``a`` 标注；``env.eval.teleop`` 指定遥操作设备；``env.eval.override_cfg.target_ee_pose`` 为任务目标位姿。
 
-集群设置
-----------------------------------------
-本步骤同 :doc:`franka` 中的 ``运行实验`` 下的 ``集群配置`` 部分。
+         **独立真机模式（``standalone_realworld``）行为**
 
-配置文件
-----------------------------------------
-本步骤同 :doc:`franka` 中的 ``配置文件`` 小节，对 ``examples/embodiment/config/realworld_charger_sac_cnn_async_standalone_reward.yaml`` 进行配置。
-特别的，还需要启用位于 ``reward`` 段的 reward model 相关参数：
+         开启 ``standalone_realworld: True`` 后，奖励模型经 ``reward_threshold`` 过滤后的成功/失败判定会直接替换环境原生奖励并触发复位，低于阈值的概率置为 ``0``，加权求和相关参数（``reward_mode``、``reward_weight``、``env_reward_weight``）不生效。
 
-.. code-block:: yaml
+   .. tab-item:: Qwen VLM 奖励模型
 
-   reward:
-     use_reward_model: True
-     group_name: "RewardGroup"
-     standalone_realworld: True
-     reward_mode: "per_step"
-     reward_threshold: 0.8
+      Qwen VLM 奖励模型用 Qwen3-VL-4B（LoRA）观察 5 帧双视角滑动窗口，将动作趋势判别映射为标量奖励：``positive`` → ``1.0``、``negative`` → ``-0.2``、``unclear`` → ``0.0``、``invalid`` → ``0.0``。机械臂到达目标并保持后记录 ``success_once``，额外追加 ``gt_success_bonus``\ （``+20.0``）。
 
-     model:
-       model_path: /path/to/reward_model_checkpoint
-       model_type: "resnet"
+      **1. 安装依赖**
 
-其中：
+      在控制机安装 Franka 环境（GPU 节点的 Qwen3-VL 微调依赖见 :doc:`sft_vlm`）：
 
-- ``reward_mode`` 控制 reward model 在每一步推理，还是仅在终止帧推理。
-- ``standalone_realworld`` 利用 reward model 直接判断任务是否成功，进而触发重置。
-- ``reward_threshold`` 用于对 reward model 输出的成功概率做阈值过滤；低于阈值的项会被置为 ``0``。
-- ``model_path`` 指向用于在线推理的 reward model 权重。
+      .. code-block:: bash
 
-运行
-----------------------------------------
-启动训练后，reward model 会直接基于图像观测判定任务成功/失败，并驱动环境重置。
-其余步骤请继续参照 :doc:`franka` 中 ``运行实验`` 章节执行。
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
-Rollout 阶段的 worker 交互
-----------------------------------------------
-与 :doc:`../../extending/reward_model` 中的 ``3.2 Rollout 阶段的 worker 交互`` 和 ``3.3 最终 reward 的计算`` 部分不同的是：
-在真机系统中，由于启动了 ``standalone_realworld``，reward model 将不再 `将 env reward 与 reward model output 组合`。
+      **2. 采集双视角轨迹**
 
-换句话说，reward model 在 RL 中 `不会` 作为 env worker 中的附加 reward 来源参与最终 reward 的构造，
-因为系统会直接绕过 ``env_reward`` 和 ``reward_model_output`` 加权求和的过程。
-因此，reward_mode、reward_weight、env_reward_weight 均不生效，最终 reward 由 FrankaEnv 内部直接基于 reward model 判定成功/失败后生成。
+      在 ``examples/embodiment/config/realworld_collect_data.yaml`` 中开启 ``pickle_episode`` 导出并设 ``only_success: False``，关闭相对坐标系（``use_relative_frame: False``，让 TCP 坐标保持绝对基坐标系），并映射全局与腕部相机序列号：
 
-从系统的角度看，真机系统中的实际行为可以看做：
-直接替换 env worker 中的 env_reward，通过沿用原本 env_reward 的功能来实现奖励赋值和控制系统重置等目的，从根本上进行了 reward model 接入。
+      .. code-block:: yaml
+
+         env:
+           eval:
+             use_relative_frame: False
+             override_cfg:
+               camera_names:
+                 "SERIAL1": "global"
+                 "SERIAL2": "wrist_1"
+             data_collection:
+               enabled: True
+               save_dir: /path/to/run
+               export_format: pickle_episode
+               only_success: False
+
+      缓慢移动机械臂，采集 50 条以上覆盖成功与失败结局的轨迹（确保 ``wrist_1`` 与 ``global`` 视角均能清晰看到末端与目标）：
+
+      .. code-block:: bash
+
+         rlinf collect realworld_collect_data
+
+      **3. 预处理并微调 Qwen3-VL-4B（LoRA）**
+
+      将原始 ``.pkl`` 切分为 5 帧双视角窗口（生成 ``dataset_info.json`` 以及含 ``segments.jsonl`` 和 ``pkl/`` 的 ``train/``、``eval/`` 目录）。若原始数据不含 GAE 信号，使用第二条命令传入 ``--target-ee-pose``\ （单位为米，仅需位置时可只传 ``X,Y,Z``）：
+
+      .. code-block:: bash
+
+         # 基于 GAE 或 reward 自动标注
+         python -m examples.reward.vlm_trend.preprocess_reward_dataset \
+             --raw-data-path /path/to/run/pickle_episode \
+             --output-dir /path/to/processed_vlm_trend_reward_data \
+             --window-size 5 \
+             --task-description "Pick up the peg and insert it into the hole."
+
+         # 或基于到目标位姿的 TCP 距离自动标注（--delta-threshold 单位为米）
+         python -m examples.reward.vlm_trend.preprocess_reward_dataset \
+             --raw-data-path /path/to/run/pickle_episode \
+             --output-dir /path/to/processed_vlm_trend_reward_data \
+             --window-size 5 \
+             --target-ee-pose "X,Y,Z,RX,RY,RZ" \
+             --delta-threshold 0.005
+
+      在 ``examples/sft/config/qwen3vl_sft_vlm_trend_reward.yaml`` 中将 ``actor.model.model_path`` 指向本地 ``Qwen3-VL-4B-Instruct`` 目录，导出 ``VLM_TREND_REWARD_DATA_ROOT`` 并启动 LoRA 微调：
+
+      .. code-block:: bash
+
+         export VLM_TREND_REWARD_DATA_ROOT=/path/to/processed_vlm_trend_reward_data
+         rlinf train qwen3vl_sft_vlm_trend_reward
+
+      记录训练产出的 LoRA checkpoint 路径（例如 ``checkpoints/global_step_3000``）。
+
+      **4. 启动真机 RL**
+
+      在 ``examples/embodiment/config/realworld_peginsertion_rlpd_cnn_async_vlm_reward.yaml`` 中填写 ``reward.model.model_path``\ （基础 Qwen3-VL-4B）、``reward.model.lora_path``\ （LoRA 权重）以及集群配置，然后在 Ray head 节点启动：
+
+      .. code-block:: yaml
+
+         reward:
+           model:
+             model_path: "/path/to/Qwen3-VL-4B-Instruct"
+             lora_path: "/path/to/qwen3-vl-lora-checkpoint"
+
+      .. code-block:: bash
+
+         rlinf train realworld_peginsertion_rlpd_cnn_async_vlm_reward
+
+      .. dropdown:: 进阶配置（可选）
+
+         **SFT 配置（``examples/sft/config/qwen3vl_sft_vlm_trend_reward.yaml``）**
+
+         仓库配置默认关闭 ``gradient_checkpointing: false`` 并采用 ``sharding_strategy: no_shard``\ （适配单张 RTX 4090）；如需节省显存，可将 ``gradient_checkpointing`` 改为 ``true``：
+
+         .. code-block:: yaml
+
+            data:
+              type: vlm
+              dataset_name: "vlm_trend_reward_sft"
+              train_data_paths: "${oc.env:VLM_TREND_REWARD_DATA_ROOT}/train/segments.jsonl"
+              val_data_paths: "${oc.env:VLM_TREND_REWARD_DATA_ROOT}/eval/segments.jsonl"
+              video_root: "${oc.env:VLM_TREND_REWARD_DATA_ROOT}"
+
+            actor:
+              model:
+                model_type: qwen3_vl
+                model_path: /path/to/Qwen3-VL-4B-Instruct
+                is_lora: true
+                lora_rank: 16
+                attn_implementation: flash_attention_2
+              fsdp_config:
+                gradient_checkpointing: false
+                sharding_strategy: no_shard
+
+         **RL 奖励配置（``examples/embodiment/config/realworld_peginsertion_rlpd_cnn_async_vlm_reward.yaml``）**
+
+         .. code-block:: yaml
+
+            reward:
+              use_reward_model: true
+              worker_type: model
+              group_name: "RewardGroup"
+              standalone_realworld: False
+              reward_mode: history_buffer
+              history_reward_assign: true
+              reward_weight: 1.0
+              env_reward_weight: 0.0
+              reward_threshold: 0.5
+              model:
+                model_path: "/path/to/Qwen3-VL-4B-Instruct"
+                model_type: "buffered_vlm"
+                lora_path: "/path/to/qwen3-vl-lora-checkpoint"
+                gt_success_bonus: 20.0
+                precision: "bf16"
+                input_builder_name: vlm_trend_reward_input_builder
+                input_builder_params:
+                  default_task_description: "Pick up the peg and insert it into the hole."
+                reward_parser_name: vlm_trend_reward_parser
+                reward_parser_params:
+                  positive_reward: 1.0
+                  negative_reward: -0.2
+                  unclear_reward: 0.0
+                  invalid_reward: 0.0
+                history_buffers:
+                  history_window:
+                    history_size: 5
+                    min_history_size: 5
+                    input_interval: 1
+                    history_keys:
+                      - main_images
+                      - extra_view_images
+                    input_on_done: false
+                interval_reward: 0.0
+                max_new_tokens: 16
+                do_sample: false
+                temperature: 0.0
+
+            cluster:
+              num_nodes: 2
+              component_placement:
+                actor:
+                  node_group: "4090"
+                env:
+                  node_group: franka
+                reward:
+                  node_group: "4090"
+
+         **核心字段与奖励计算说明**
+
+         - ``reward_mode: history_buffer`` 按环境缓存最近 5 帧双视角图像（``main_images`` 与 ``extra_view_images``），凑满 ``min_history_size`` 帧后在本地 reward worker 中推理（``worker_type: model``），历史不足时返回 ``0.0``。
+         - ``history_reward_assign: true`` 将 VLM 解析出的趋势奖励反向赋给窗口内每一步。
+         - ``env_reward_weight: 0.0`` 使训练主要依赖 VLM 趋势引导，到达目标位姿触发 ``success_once`` 后叠加 ``gt_success_bonus: 20.0``。
+
+结果与常见问题
+--------------
+
+在 TensorBoard（``tensorboard --logdir ./logs``）中查看奖励分布、VLM 趋势输出和 ``env/success_once``；日志配置见 :doc:`训练指标 <../../reference/metrics>`。
+
+.. list-table::
+   :header-rows: 1
+   :widths: 38 62
+
+   * - 现象
+     - 解决方法
+   * - ResNet 模式下 ``reward_weight`` 或 ``reward_mode`` 不生效
+     - 开启 ``standalone_realworld: True`` 后由奖励模型直接替换原生环境奖励并触发复位，属于预期行为。
+   * - ResNet 奖励模型在真机数据上过早触发早停
+     - 在奖励模型训练配置中将 ``runner.early_stop.min_delta`` 降至 ``1e-6``。
+   * - 无 GAE 信号时 VLM 趋势预处理报错或标签全为中性
+     - 传入 ``--target-ee-pose "X,Y,Z,RX,RY,RZ"`` 并调整 ``--delta-threshold``\ （单位米，可从 ``0.005`` 起步），且确认数据采集时设置了 ``use_relative_frame: False``。
+   * - Qwen3-VL-4B LoRA 微调显存不足
+     - 在 ``qwen3vl_sft_vlm_trend_reward.yaml`` 中开启 ``actor.fsdp_config.gradient_checkpointing: true``。

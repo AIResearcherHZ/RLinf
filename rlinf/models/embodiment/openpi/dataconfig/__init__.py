@@ -18,30 +18,34 @@ import difflib
 import pathlib
 from typing import Optional
 
-import openpi.models.pi0_config as pi0_config
-import openpi.training.optimizer as _optimizer
-import openpi.training.weight_loaders as weight_loaders
 from omegaconf import DictConfig, OmegaConf
-from openpi.training.config import (
+
+from rlinf.models.embodiment.openpi import pi0_config
+from rlinf.models.embodiment.openpi.dataconfig.base import (
     AssetsConfig,
     DataConfig,
     TrainConfig,
 )
-
 from rlinf.models.embodiment.openpi.dataconfig.behavior_dataconfig import (
     LeRobotBehaviorDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.calvin_dataconfig import (
     LeRobotCalvinDataConfig,
 )
-from rlinf.models.embodiment.openpi.dataconfig.dual_franka_tcp_rot6d_dataconfig import (
-    DualFrankaTcpRot6dDataConfig,
+from rlinf.models.embodiment.openpi.dataconfig.dexjoco_dataconfig import (
+    LeRobotDexJoCoDataConfig,
+)
+from rlinf.models.embodiment.openpi.dataconfig.dual_arm_tcp_rot6d_dataconfig import (
+    DualArmTcpRot6dDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.franka_co_training_dataconfig import (
     LeRobotFrankaEEDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.franka_dataconfig import (
     CustomDataConfig,
+)
+from rlinf.models.embodiment.openpi.dataconfig.geniesim_dual_arm_dataconfig import (
+    LeRobotGenieSimDualArmDataConfig,
 )
 from rlinf.models.embodiment.openpi.dataconfig.gsenv_dataconfig import (
     LeRobotGSEnvDataConfig,
@@ -73,6 +77,12 @@ from rlinf.models.embodiment.openpi.dataconfig.robocasa_dataconfig import (
 from rlinf.models.embodiment.openpi.dataconfig.robotwin_aloha_dataconfig import (
     LeRobotAlohaDataConfig,
 )
+from rlinf.models.embodiment.openpi.dataconfig.so101_dataconfig import (
+    SO101JointDataConfig,
+)
+from rlinf.models.embodiment.openpi.dataconfig.yam_dataconfig import (
+    LeRobotYamDataConfig,
+)
 
 _CONFIGS = [
     TrainConfig(
@@ -84,9 +94,6 @@ _CONFIGS = [
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_libero/assets"),
             extra_delta_transform=True,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
-        ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
     ),
     TrainConfig(
@@ -97,9 +104,6 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_libero/assets"),
             extra_delta_transform=True,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
         ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
     ),
@@ -115,18 +119,31 @@ _CONFIGS = [
             extra_delta_transform=False,
         ),
         batch_size=256,
-        lr_schedule=_optimizer.CosineDecaySchedule(
-            warmup_steps=10_000,
-            peak_lr=5e-5,
-            decay_steps=1_000_000,
-            decay_lr=5e-5,
-        ),
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
+    ),
+    TrainConfig(
+        name="pi05_libero_mem",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=10, discrete_state_input=False
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id="CollisionCode/libero_mem_lerobot_v2.1",
+            base_config=DataConfig(prompt_from_task=True),
+            image_key="observation.images.image",
+            wrist_image_key="observation.images.wrist_image",
+            state_key="observation.state",
+            action_key="action",
+        ),
+    ),
+    TrainConfig(
+        name="pi05_geniesim_g2_ah10",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=10, discrete_state_input=True
+        ),
+        data=LeRobotGenieSimDualArmDataConfig(
+            base_config=DataConfig(prompt_from_task=True),
+        ),
     ),
     TrainConfig(
         name="pi0_maniskill",
@@ -156,13 +173,9 @@ _CONFIGS = [
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_maniskill/assets"),
             extra_delta_transform=False,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         seed=0,
         batch_size=256,
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
         num_workers=8,
         num_train_steps=5_000,
@@ -186,13 +199,36 @@ _CONFIGS = [
             default_prompt="insert the peg in the hole",
             output_action_dim=8,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base"
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+        seed=0,
+        batch_size=256,
+        ema_decay=0.999,
+        num_workers=8,
+        num_train_steps=5_000,
+        log_interval=5,
+        save_interval=250,
+    ),
+    TrainConfig(
+        name="pi05_maniskill_eef_rot6d",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=True,
+        ),
+        data=LeRobotRLTManiSkillJointDataConfig(
+            repo_id="physical-intelligence/maniskill",
+            base_config=DataConfig(prompt_from_task=False),
+            assets=AssetsConfig(
+                assets_dir="checkpoints/torch/pi05_maniskill_eef_rot6d/assets"
+            ),
+            extra_delta_transform=False,
+            default_prompt="insert the peg in the hole",
+            output_action_dim=10,
+            eef_rot6d=True,
         ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         seed=0,
         batch_size=256,
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
         num_workers=8,
         num_train_steps=5_000,
@@ -213,9 +249,6 @@ _CONFIGS = [
             task_key="task",
             default_prompt="pick up the cube",
             output_action_dim=4,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
         ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         seed=0,
@@ -246,13 +279,9 @@ _CONFIGS = [
             default_prompt="pick up the cube",
             output_action_dim=4,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         seed=0,
         batch_size=256,
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
         num_workers=8,
         num_train_steps=5_000,
@@ -272,13 +301,9 @@ _CONFIGS = [
             ),
             output_action_dim=6,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         seed=0,
         batch_size=16,
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
         num_workers=8,
         num_train_steps=5_000,
@@ -299,18 +324,29 @@ _CONFIGS = [
             output_action_dim=7,
             pad_state=False,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         seed=0,
         batch_size=16,
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
         num_workers=8,
         num_train_steps=5_000,
         log_interval=5,
         save_interval=250,
+    ),
+    # UR5e shares the Franka transforms but uses its own dataset and normalization statistics.
+    TrainConfig(
+        name="pi05_ur5e",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=20, discrete_state_input=True
+        ),
+        data=LeRobotFrankaEEDataConfig(
+            repo_id="ur5e",
+            base_config=DataConfig(prompt_from_task=True),
+            output_action_dim=7,
+            pad_state=False,
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+        batch_size=16,
     ),
     TrainConfig(
         name="pi05_franka_pnp",
@@ -328,9 +364,6 @@ _CONFIGS = [
             ),
             extra_delta_transform=False,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base/params"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         seed=0,
         batch_size=32,
@@ -338,6 +371,27 @@ _CONFIGS = [
         num_train_steps=30_000,
         log_interval=100,
         save_interval=10_000,
+    ),
+    TrainConfig(
+        name="pi05_so101_joint",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=20, action_dim=32, discrete_state_input=True
+        ),
+        data=SO101JointDataConfig(
+            repo_id="so101_joint",
+            # LeRobot v3 samples expose task text as ``task``. The SO-101
+            # repack transform maps it to OpenPI's ``prompt`` field directly.
+            base_config=DataConfig(prompt_from_task=False),
+            assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_base/assets"),
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+        seed=0,
+        batch_size=16,
+        ema_decay=0.999,
+        num_workers=8,
+        num_train_steps=5_000,
+        log_interval=5,
+        save_interval=250,
     ),
     TrainConfig(
         name="pi05_maniskill_sim_real_co_training",
@@ -352,13 +406,9 @@ _CONFIGS = [
                 assets_dir="checkpoints/torch/pi05_maniskill_sim_real_co_training/assets"
             ),
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         seed=0,
         batch_size=16,
-        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
         ema_decay=0.999,
         num_workers=8,
         num_train_steps=5_000,
@@ -374,9 +424,6 @@ _CONFIGS = [
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_metaworld/assets"),
             extra_delta_transform=False,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
-        ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
     ),
     TrainConfig(
@@ -390,9 +437,6 @@ _CONFIGS = [
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_metaworld/assets"),
             extra_delta_transform=False,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base/params"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
     ),
     TrainConfig(
@@ -405,9 +449,6 @@ _CONFIGS = [
             ),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_calvin/assets"),
             extra_delta_transform=False,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
         ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         num_train_steps=30_000,
@@ -425,9 +466,6 @@ _CONFIGS = [
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_calvin/assets"),
             extra_delta_transform=False,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base/params"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         num_train_steps=30_000,
     ),
@@ -439,9 +477,6 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(asset_id="physical-intelligence/robocasa_all_human"),
             extra_delta_transform=False,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
         ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         num_train_steps=100_000,
@@ -456,9 +491,6 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_robocasa365/assets"),
             extra_delta_transform=False,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
         ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         num_train_steps=30_000,
@@ -475,9 +507,6 @@ _CONFIGS = [
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_robocasa365/assets"),
             extra_delta_transform=False,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
-        ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         num_train_steps=30_000,
     ),
@@ -493,7 +522,6 @@ _CONFIGS = [
             ),
             extra_delta_transform=True,  # True for delta action, False for abs_action
         ),
-        freeze_filter=pi0_config.Pi0Config().get_freeze_filter(),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         num_train_steps=30_000,
     ),
@@ -512,6 +540,19 @@ _CONFIGS = [
         num_train_steps=20_000,
     ),
     TrainConfig(
+        name="pi05_rmbench",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            discrete_state_input=True,
+            action_horizon=32,
+        ),
+        data=LeRobotAlohaDataConfig(
+            repo_id="rmbench",
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        num_train_steps=11_642,
+    ),
+    TrainConfig(
         name="pi0_behavior",
         model=pi0_config.Pi0Config(),
         data=LeRobotBehaviorDataConfig(
@@ -519,9 +560,6 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_behavior/assets"),
             extra_delta_transform=True,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
         ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         num_train_steps=30_000,
@@ -538,9 +576,6 @@ _CONFIGS = [
             use_all_wrist_images=True,
             use_quantile_norm=True,
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi0_base/params"
-        ),
         pytorch_weight_path="checkpoints/torch/pi0_base",
         num_train_steps=30_000,
     ),
@@ -554,9 +589,6 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_r2s2r/assets"),
             extra_delta_transform=False,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base/params"
         ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
         num_train_steps=30_000,
@@ -596,9 +628,6 @@ _CONFIGS = [
             base_config=DataConfig(prompt_from_task=False),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi0_isaaclab/assets"),
         ),
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            "checkpoints/jax/pi05_base/params"
-        ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
     ),
     TrainConfig(
@@ -606,10 +635,26 @@ _CONFIGS = [
         model=pi0_config.Pi0Config(
             pi05=True, action_horizon=20, discrete_state_input=False
         ),
-        data=DualFrankaTcpRot6dDataConfig(
+        data=DualArmTcpRot6dDataConfig(
             repo_id="",
             base_config=DataConfig(prompt_from_task=True),
             assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_base/assets"),
+            extra_delta_transform=True,
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+    ),
+    TrainConfig(
+        name="pi05_dualarx5_tcp_rot6d",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=20, discrete_state_input=False
+        ),
+        data=DualArmTcpRot6dDataConfig(
+            repo_id="",
+            base_config=DataConfig(prompt_from_task=False),
+            assets=AssetsConfig(assets_dir="checkpoints/torch/pi05_base/assets"),
+            prompt_key="task",
+            main_image_key="base_0_rgb",
+            pad_in_input=False,
             extra_delta_transform=True,
         ),
         pytorch_weight_path="checkpoints/torch/pi05_base",
@@ -641,6 +686,47 @@ _CONFIGS = [
         ),
         pytorch_weight_path="checkpoints/torch/pi05_droid_polaris",
     ),
+    TrainConfig(
+        name="pi05_droid_robolab",
+        model=pi0_config.Pi0Config(
+            action_horizon=15,
+            pi05=True,
+            max_token_len=200,
+        ),
+        data=LeRobotPolarisDroidDataConfig(
+            repo_id="physical-intelligence/droid",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(asset_id="assets/droid"),
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_droid_robolab",
+    ),
+    TrainConfig(
+        name="pi05_yam_joint",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_horizon=30, discrete_state_input=True
+        ),
+        data=LeRobotYamDataConfig(
+            repo_id="yam",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(asset_id="yam"),
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+    ),
+    TrainConfig(
+        name="pi05_dexjoco",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            max_token_len=250,
+            discrete_state_input=True,
+        ),
+        data=LeRobotDexJoCoDataConfig(
+            repo_id="dexjoco",
+            base_config=DataConfig(prompt_from_task=False),
+            assets=AssetsConfig(asset_id="dexjoco"),
+        ),
+        pytorch_weight_path="checkpoints/torch/pi05_base",
+    ),
 ]
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
@@ -650,6 +736,9 @@ _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 def _override_with_model_path(config: TrainConfig, model_path: str) -> TrainConfig:
     """Return a copy of the config with assets/weight paths set from model_path."""
+    from rlinf.models import resolve_model_path
+
+    model_path = resolve_model_path(model_path)
     data_config = config.data
     if (
         dataclasses.is_dataclass(data_config)

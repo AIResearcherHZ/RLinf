@@ -24,7 +24,6 @@ from rlinf.config import SupportedModel
 class TransformType(Enum):
     SPLIT_QKV = "split_qkv"
     SPLIT_QKV_BIAS = "split_qkv_bias"
-    SPLIT_FC1 = "split_fc1"
     SPLIT_EXPERT_FC1 = "split_expert_fc1"
     SPLIT_NONE = "split_none"
 
@@ -94,39 +93,11 @@ class TransformFunc:
         new_statedict[weight_names[2]] = v_full.clone()
 
     @staticmethod
-    def split_fc1(
-        linear_fc1: torch.Tensor, new_statedict: dict, weight_names: list[str], config
-    ) -> None:
-        assert weight_names is not None and len(weight_names) == 2, (
-            f"split_fc1 transform expects two weight names, got {weight_names}"
-        )
-
-        tp_size = config.model_config.tensor_model_parallel_size
-        target_tp = config.reshard_tp_size
-        split_size = linear_fc1.shape[0] // (tp_size // target_tp)
-        linear_fc1_slice = torch.split(linear_fc1, split_size, dim=0)
-
-        gate_proj_shards = []
-        up_proj_shards = []
-        for weight in linear_fc1_slice:
-            assert weight.shape[0] % 2 == 0, (
-                f"linear_fc1 weight shape {weight.shape} is not even along dim 0"
-            )
-            weight_chunk = torch.chunk(weight, 2, dim=0)
-            gate_proj_shards.append(weight_chunk[0])
-            up_proj_shards.append(weight_chunk[1])
-        gate_proj = torch.cat(gate_proj_shards, dim=0)
-        up_proj = torch.cat(up_proj_shards, dim=0)
-
-        new_statedict[weight_names[0]] = gate_proj.clone()
-        new_statedict[weight_names[1]] = up_proj.clone()
-
-    @staticmethod
     def split_expert_fc1(
         linear_fc1: torch.Tensor, new_statedict: dict, weight_names: list[str], config
     ) -> None:
         assert weight_names is not None and len(weight_names) == 2, (
-            f"split_fc1 transform expects two weight names, got {weight_names}"
+            f"split_expert_fc1 transform expects two weight names, got {weight_names}"
         )
 
         weight_chunk = torch.chunk(linear_fc1, 2, dim=0)
@@ -193,8 +164,6 @@ class BaseConvertor:
             transform, targets = mapped
             if transform in (TransformType.SPLIT_QKV, TransformType.SPLIT_QKV_BIAS):
                 TransformFunc._split_gqa_tensor(v, converted, targets, self.cfg)
-            elif transform == TransformType.SPLIT_FC1:
-                TransformFunc.split_fc1(v, converted, targets, self.cfg)
             elif transform == TransformType.SPLIT_EXPERT_FC1:
                 TransformFunc.split_expert_fc1(v, converted, targets, self.cfg)
             elif transform == TransformType.SPLIT_NONE:
@@ -262,14 +231,16 @@ class Qwen25Convertor(BaseConvertor):
                 TransformType.SPLIT_NONE,
                 [r"model.layers.\g<i>.self_attn.o_proj.\g<wb>"],
             ),
-            # mlp fc1
+            # mlp gate/up (tp_gather_fn already split fused fc1)
             ConvertorRule(
-                re.compile(rf"decoder\.layers\.{LID}\.mlp\.linear_fc1\.{WB}$"),
-                TransformType.SPLIT_FC1,
-                [
-                    r"model.layers.\g<i>.mlp.gate_proj.\g<wb>",
-                    r"model.layers.\g<i>.mlp.up_proj.\g<wb>",
-                ],
+                re.compile(rf"decoder\.layers\.{LID}\.mlp\.gate_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [r"model.layers.\g<i>.mlp.gate_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(rf"decoder\.layers\.{LID}\.mlp\.up_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [r"model.layers.\g<i>.mlp.up_proj.\g<wb>"],
             ),
             # mlp fc2
             ConvertorRule(
@@ -334,14 +305,16 @@ class Qwen25VLConvertor(BaseConvertor):
                 TransformType.SPLIT_NONE,
                 [f"{HF_V_DECODER_PREFIX}" + r".\g<i>.attn.proj.\g<wb>"],
             ),
-            # mlp fc1
+            # mlp gate/up (tp_gather_fn already split fused fc1)
             ConvertorRule(
-                re.compile(rf"^{MG_V_DECODER_PREFIX}\.{B}\.mlp\.linear_fc1\.{WB}$"),
-                TransformType.SPLIT_FC1,
-                [
-                    f"{HF_V_DECODER_PREFIX}" + r".\g<i>.mlp.gate_proj.\g<wb>",
-                    f"{HF_V_DECODER_PREFIX}" + r".\g<i>.mlp.up_proj.\g<wb>",
-                ],
+                re.compile(rf"^{MG_V_DECODER_PREFIX}\.{B}\.mlp\.gate_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [f"{HF_V_DECODER_PREFIX}" + r".\g<i>.mlp.gate_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(rf"^{MG_V_DECODER_PREFIX}\.{B}\.mlp\.up_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [f"{HF_V_DECODER_PREFIX}" + r".\g<i>.mlp.up_proj.\g<wb>"],
             ),
             # mlp fc2
             ConvertorRule(
@@ -411,14 +384,16 @@ class Qwen25VLConvertor(BaseConvertor):
                 TransformType.SPLIT_NONE,
                 [f"{HF_LLM_PREFIX}" + r".decoder.layers.\g<i>.self_attn.o_proj.\g<wb>"],
             ),
-            # mlp fc1
+            # mlp gate/up (tp_gather_fn already split fused fc1)
             ConvertorRule(
-                re.compile(rf"^{MG_LLM_DECODER_PREFIX}\.{B}\.mlp\.linear_fc1\.{WB}$"),
-                TransformType.SPLIT_FC1,
-                [
-                    f"{HF_LLM_PREFIX}" + r".decoder.layers.\g<i>.mlp.gate_proj.\g<wb>",
-                    f"{HF_LLM_PREFIX}" + r".decoder.layers.\g<i>.mlp.up_proj.\g<wb>",
-                ],
+                re.compile(rf"^{MG_LLM_DECODER_PREFIX}\.{B}\.mlp\.gate_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [f"{HF_LLM_PREFIX}" + r".decoder.layers.\g<i>.mlp.gate_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(rf"^{MG_LLM_DECODER_PREFIX}\.{B}\.mlp\.up_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [f"{HF_LLM_PREFIX}" + r".decoder.layers.\g<i>.mlp.up_proj.\g<wb>"],
             ),
             # mlp fc2
             ConvertorRule(
@@ -551,14 +526,16 @@ class Qwen3DenseConvertor(Qwen3BaseConvertor):
 
         return [
             *super().build_rules(),
-            # mlp fc1
+            # mlp gate/up (tp_gather_fn already split fused fc1)
             ConvertorRule(
-                re.compile(rf"decoder\.layers\.{LID}\.mlp\.linear_fc1\.{WB}$"),
-                TransformType.SPLIT_FC1,
-                [
-                    r"model.layers.\g<i>.mlp.gate_proj.\g<wb>",
-                    r"model.layers.\g<i>.mlp.up_proj.\g<wb>",
-                ],
+                re.compile(rf"decoder\.layers\.{LID}\.mlp\.gate_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [r"model.layers.\g<i>.mlp.gate_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(rf"decoder\.layers\.{LID}\.mlp\.up_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [r"model.layers.\g<i>.mlp.up_proj.\g<wb>"],
             ),
             # mlp fc2
             ConvertorRule(
@@ -575,6 +552,207 @@ class Qwen3DenseConvertor(Qwen3BaseConvertor):
                 [r"model.layers.\g<i>.post_attention_layernorm.weight"],
             ),
         ]
+
+
+class Qwen35Convertor(BaseConvertor):
+    """Convert target TP shards of Qwen3.5 VL, including its MTP branch."""
+
+    _LAYER = re.compile(
+        r"(?:language_model\.)?(?:decoder\.layers\.(?P<i>\d+)|"
+        r"mtp\.layers\.(?P<m>\d+)\.mtp_model_layer)\.(?P<name>.+)"
+    )
+    _VISION_QKV = re.compile(
+        r"vision_model\.decoder\.layers\.(?P<i>\d+)\.self_attention\.linear_qkv\.(?P<wb>weight|bias)"
+    )
+
+    def __init__(self, config, strict: bool = False):
+        model, tp = config.model_config, config.reshard_tp_size
+        vision = config.vision_config
+        assert vision is not None, "Qwen3.5 VL conversion requires vision_config."
+        sizes = (
+            model.num_attention_heads,
+            model.linear_num_key_heads,
+            model.linear_num_value_heads,
+        )
+        assert tp >= 1 and all(size % tp == 0 for size in sizes), (
+            f"Qwen3.5 language head dimensions {sizes} must be divisible by target TP={tp}."
+        )
+        ffn_tp = config.rollout_full_tp_size if config.enable_dp_attention else tp
+        assert ffn_tp >= 1 and model.ffn_hidden_size % ffn_tp == 0, (
+            f"Qwen3.5 FFN dimension {model.ffn_hidden_size} must be divisible "
+            f"by target FFN TP={ffn_tp}."
+        )
+        groups = model.num_query_groups
+        assert groups % tp == 0 or tp % groups == 0, (
+            f"Qwen3.5 KV groups={groups} and target TP={tp} must divide one another."
+        )
+        vision_tp = config.rollout_vision_tp_size
+        vision_sizes = (
+            vision.num_heads,
+            vision.intermediate_size,
+            vision.hidden_size * vision.spatial_merge_size**2,
+        )
+        assert all(size % vision_tp == 0 for size in vision_sizes), (
+            f"Qwen3.5 vision dimensions {vision_sizes} must be divisible by vision TP={vision_tp}."
+        )
+        super().__init__(config, strict)
+
+    def build_rules(self) -> list[ConvertorRule]:
+        rules = []
+
+        def add(source: str, target: str) -> None:
+            rules.append(
+                ConvertorRule(re.compile(source), TransformType.SPLIT_NONE, [target])
+            )
+
+        root = r"(?:language_model\.)?"
+        add(
+            root + r"embedding\.word_embeddings\.weight",
+            "model.language_model.embed_tokens.weight",
+        )
+        add(
+            root + r"decoder\.final_layernorm\.weight",
+            "model.language_model.norm.weight",
+        )
+        add(root + r"output_layer\.weight", "lm_head.weight")
+        layer_names = {
+            "self_attention.linear_qkv.layer_norm_weight": "input_layernorm.weight",
+            "self_attention.in_proj.layer_norm_weight": "input_layernorm.weight",
+            "self_attention.q_layernorm.weight": "self_attn.q_norm.weight",
+            "self_attention.k_layernorm.weight": "self_attn.k_norm.weight",
+            "self_attention.linear_proj.weight": "self_attn.o_proj.weight",
+            "self_attention.A_log": "linear_attn.A_log",
+            "self_attention.dt_bias": "linear_attn.dt_bias",
+            "self_attention.conv1d.weight": "linear_attn.conv1d.weight",
+            "self_attention.out_proj.weight": "linear_attn.out_proj.weight",
+            "mlp.gate_proj.weight": "mlp.gate_proj.weight",
+            "mlp.up_proj.weight": "mlp.up_proj.weight",
+            "mlp.linear_fc2.weight": "mlp.down_proj.weight",
+            "mlp.linear_fc1.layer_norm_weight": "post_attention_layernorm.weight",
+        }
+        for source, target in layer_names.items():
+            add(
+                root + r"decoder\.layers\.(?P<i>\d+)\." + re.escape(source),
+                rf"model.language_model.layers.\g<i>.{target}",
+            )
+            if "in_proj" not in source and "linear_attn" not in target:
+                add(
+                    root
+                    + r"mtp\.layers\.(?P<i>\d+)\.mtp_model_layer\."
+                    + re.escape(source),
+                    rf"mtp.layers.\g<i>.{target}",
+                )
+        for source, target in {
+            "eh_proj": "fc",
+            "enorm": "pre_fc_norm_embedding",
+            "hnorm": "pre_fc_norm_hidden",
+            "final_layernorm": "norm",
+        }.items():
+            add(root + rf"mtp\.layers\.0\.{source}\.weight", f"mtp.{target}.weight")
+
+        vision_names = {
+            "self_attention.linear_proj": "attn.proj",
+            "mlp.linear_fc1": "mlp.linear_fc1",
+            "mlp.linear_fc2": "mlp.linear_fc2",
+        }
+        for source, target in vision_names.items():
+            add(
+                r"vision_model\.decoder\.layers\.(?P<i>\d+)\."
+                + re.escape(source)
+                + r"\.(?P<wb>weight|bias)",
+                rf"model.visual.blocks.\g<i>.{target}.\g<wb>",
+            )
+        for source, target in (
+            ("self_attention.linear_qkv", "norm1"),
+            ("mlp.linear_fc1", "norm2"),
+        ):
+            add(
+                r"vision_model\.decoder\.layers\.(?P<i>\d+)\."
+                + re.escape(source)
+                + r"\.layer_norm_(?P<wb>weight|bias)",
+                rf"model.visual.blocks.\g<i>.{target}.\g<wb>",
+            )
+        add(
+            r"vision_model\.patch_embed\.proj\.(?P<wb>weight|bias)",
+            r"model.visual.patch_embed.proj.\g<wb>",
+        )
+        add(r"vision_model\.pos_embed\.weight", "model.visual.pos_embed.weight")
+        add(
+            r"vision_model\.merger\.patch_norm\.(?P<wb>weight|bias)",
+            r"model.visual.merger.norm.\g<wb>",
+        )
+        add(
+            r"vision_model\.merger\.(?P<fc>linear_fc[12])\.(?P<wb>weight|bias)",
+            r"model.visual.merger.\g<fc>.\g<wb>",
+        )
+        return rules
+
+    def convert(self, state_dict: dict) -> dict:
+        converted, renamed = {}, {}
+        for key, tensor in state_dict.items():
+            layer = self._LAYER.fullmatch(key)
+            vision = self._VISION_QKV.fullmatch(key)
+            if vision:
+                heads = (
+                    self.cfg.vision_config.num_heads // self.cfg.rollout_vision_tp_size
+                )
+                dim = (
+                    self.cfg.vision_config.hidden_size
+                    // self.cfg.vision_config.num_heads
+                )
+                q, k, v = tensor.reshape(heads, 3, dim, *tensor.shape[1:]).unbind(1)
+                converted[
+                    f"model.visual.blocks.{vision['i']}.attn.qkv.{vision['wb']}"
+                ] = torch.cat(
+                    [part.reshape(-1, *tensor.shape[1:]) for part in (q, k, v)], dim=0
+                ).contiguous()
+                continue
+            if layer:
+                prefix = (
+                    f"mtp.layers.{layer['m']}."
+                    if layer["m"] is not None
+                    else f"model.language_model.layers.{layer['i']}."
+                )
+                if layer["name"] == "self_attention.linear_qkv.weight":
+                    converted.update(self._split_gated_qkv(prefix, tensor))
+                    continue
+                if layer["name"] == "self_attention.in_proj.weight":
+                    converted.update(self._split_gdn_in_proj(prefix, tensor))
+                    continue
+                if layer["name"] == "self_attention.out_norm.weight":
+                    converted[prefix + "linear_attn.norm.weight"] = tensor + 1
+                    continue
+            renamed[key] = tensor
+        converted.update(super().convert(renamed))
+        return converted
+
+    def _split_gated_qkv(self, prefix: str, tensor: torch.Tensor) -> dict:
+        model = self.cfg.model_config
+        groups = max(1, model.num_query_groups // self.cfg.reshard_tp_size)
+        heads = model.num_attention_heads // max(
+            model.num_query_groups, self.cfg.reshard_tp_size
+        )
+        dim, hidden = model.kv_channels, model.hidden_size
+        qg, k, v = tensor.reshape(groups, 2 * heads + 2, dim, hidden).split(
+            [2 * heads, 1, 1], dim=1
+        )
+        qg = qg.reshape(groups, 2, heads, dim, hidden).transpose(1, 2)
+        return {
+            prefix + "self_attn.q_proj.weight": qg.reshape(-1, hidden).contiguous(),
+            prefix + "self_attn.k_proj.weight": k.reshape(-1, hidden).contiguous(),
+            prefix + "self_attn.v_proj.weight": v.reshape(-1, hidden).contiguous(),
+        }
+
+    def _split_gdn_in_proj(self, prefix: str, tensor: torch.Tensor) -> dict:
+        model, tp = self.cfg.model_config, self.cfg.reshard_tp_size
+        qk = model.linear_key_head_dim * model.linear_num_key_heads // tp
+        v = model.linear_value_head_dim * model.linear_num_value_heads // tp
+        heads = model.linear_num_value_heads // tp
+        parts = tensor.split([2 * qk + v, v, heads, heads], dim=0)
+        return {
+            prefix + f"linear_attn.in_proj_{name}.weight": part.contiguous()
+            for name, part in zip(("qkv", "z", "b", "a"), parts, strict=True)
+        }
 
 
 class Qwen3MoEConvertor(Qwen3BaseConvertor):
@@ -627,7 +805,7 @@ class DeepseekV3Convertor(BaseConvertor):
     Architecture: Multi-Latent Attention (MLA) + MoE with a shared expert and
     routed experts (TE grouped-gemm layout, converted to local_experts by
     moe_te_group_to_seq upstream). All MLA projections and norms map 1:1
-    (SPLIT_NONE); TP sharding for them is handled by tp_reshard_fn_deepseek_v3.
+    (SPLIT_NONE); TP sharding for them is handled by tp_gather_fn_deepseek_v3.
     Fused fc1 (dense / shared / routed-expert) is decomposed into gate+up.
     """
 
@@ -635,6 +813,8 @@ class DeepseekV3Convertor(BaseConvertor):
         LID = r"(?P<i>\d+)"
         EID = r"(?P<ei>\d+)"
         WB = r"(?P<wb>weight|bias)"
+        # MTP layer index = num_hidden_layers (sglang nextn loads as model.layers.{NL}).
+        NL = self.cfg.model_config.num_layers
 
         return [
             # ---- model-level ----
@@ -653,7 +833,7 @@ class DeepseekV3Convertor(BaseConvertor):
                 TransformType.SPLIT_NONE,
                 [r"lm_head.weight"],
             ),
-            # MLA attention (all SPLIT_NONE; TP handled by tp_reshard_fn)
+            # MLA attention (all SPLIT_NONE; TP handled by tp_gather_fn)
             # Moonlight (q_lora_rank=None): standard q_proj, no low-rank decomposition.
             # DeepSeek-V3 (q_lora_rank=1536) does NOT have linear_q_proj.
             ConvertorRule(
@@ -733,13 +913,17 @@ class DeepseekV3Convertor(BaseConvertor):
                 [r"model.layers.\g<i>.post_attention_layernorm.weight"],
             ),
             # ---- dense MLP (dense FFN layer) ----
+            # tp_gather_fn already split fused linear_fc1 into gate_proj/up_proj
+            # per-rank (unified fc1 branch), so these just need a rename.
             ConvertorRule(
-                re.compile(rf"decoder\.layers\.{LID}\.mlp\.linear_fc1\.{WB}$"),
-                TransformType.SPLIT_FC1,
-                [
-                    r"model.layers.\g<i>.mlp.gate_proj.\g<wb>",
-                    r"model.layers.\g<i>.mlp.up_proj.\g<wb>",
-                ],
+                re.compile(rf"decoder\.layers\.{LID}\.mlp\.gate_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [r"model.layers.\g<i>.mlp.gate_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(rf"decoder\.layers\.{LID}\.mlp\.up_proj\.{WB}$"),
+                TransformType.SPLIT_NONE,
+                [r"model.layers.\g<i>.mlp.up_proj.\g<wb>"],
             ),
             ConvertorRule(
                 re.compile(rf"decoder\.layers\.{LID}\.mlp\.linear_fc2\.{WB}$"),
@@ -747,22 +931,32 @@ class DeepseekV3Convertor(BaseConvertor):
                 [r"model.layers.\g<i>.mlp.down_proj.\g<wb>"],
             ),
             # ---- shared expert MLP ----
-            ConvertorRule(
-                re.compile(
-                    rf"decoder\.layers\.{LID}\.mlp\.shared_experts\.linear_fc1\.{WB}$"
-                ),
-                TransformType.SPLIT_FC1,
-                [
-                    r"model.layers.\g<i>.mlp.shared_experts.gate_proj.\g<wb>",
-                    r"model.layers.\g<i>.mlp.shared_experts.up_proj.\g<wb>",
-                ],
-            ),
+            # shared_experts.linear_fc1 is split by tp_gather_fn (unified fc1
+            # branch) into gate_proj/up_proj; the SPLIT_NONE rules below handle
+            # them. linear_fc2 (down_proj) just renames.
             ConvertorRule(
                 re.compile(
                     rf"decoder\.layers\.{LID}\.mlp\.shared_experts\.linear_fc2\.{WB}$"
                 ),
                 TransformType.SPLIT_NONE,
                 [r"model.layers.\g<i>.mlp.shared_experts.down_proj.\g<wb>"],
+            ),
+            # Pre-split shared_experts gate/up (DPA path: tp_reshard pre-splits
+            # fused fc1 into gate_proj/up_proj to avoid slice-before-split; these
+            # just need a rename, no further split).
+            ConvertorRule(
+                re.compile(
+                    rf"decoder\.layers\.{LID}\.mlp\.shared_experts\.gate_proj\.{WB}$"
+                ),
+                TransformType.SPLIT_NONE,
+                [r"model.layers.\g<i>.mlp.shared_experts.gate_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    rf"decoder\.layers\.{LID}\.mlp\.shared_experts\.up_proj\.{WB}$"
+                ),
+                TransformType.SPLIT_NONE,
+                [r"model.layers.\g<i>.mlp.shared_experts.up_proj.\g<wb>"],
             ),
             # ---- routed experts (after moe_te_group_to_seq -> local_experts.{EID}) ----
             ConvertorRule(
@@ -793,6 +987,146 @@ class DeepseekV3Convertor(BaseConvertor):
                 TransformType.SPLIT_NONE,
                 [r"model.layers.\g<i>.mlp.gate.e_score_correction_bias"],
             ),
+            # ---- MTP (mtp.layers.0): GLM-4.7-Flash ships MTP (num_nextn_predict_layers=1);
+            # DeepSeek-V3 ran with MTP off so these were absent. mtp_model_layer mirrors a
+            # regular MLA+MoE decoder layer (same internal names) -> model.layers.{NL}.*;
+            # sglang's nextn load_weights remaps model.layers.{NL} -> model/model.decoder.
+            # final_layernorm has no HF checkpoint slot; sglang skips it (no matching param).
+            ConvertorRule(
+                re.compile(r"mtp\.layers\.0\.enorm\.weight$"),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.enorm.weight"],
+            ),
+            ConvertorRule(
+                re.compile(r"mtp\.layers\.0\.hnorm\.weight$"),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.hnorm.weight"],
+            ),
+            ConvertorRule(
+                re.compile(r"mtp\.layers\.0\.eh_proj\.weight$"),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.eh_proj.weight"],
+            ),
+            ConvertorRule(
+                re.compile(r"mtp\.layers\.0\.final_layernorm\.weight$"),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.final_layernorm.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.input_layernorm\.weight$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.input_layernorm.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.pre_mlp_layernorm\.weight$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.post_attention_layernorm.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.self_attention\.linear_q_down_proj\.weight$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.self_attn.q_a_proj.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.self_attention\.linear_q_up_proj\.weight$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.self_attn.q_b_proj.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.self_attention\.linear_q_up_proj\.layer_norm_weight$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.self_attn.q_a_layernorm.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.self_attention\.linear_kv_down_proj\.weight$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.self_attn.kv_a_proj_with_mqa.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.self_attention\.linear_kv_up_proj\.weight$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.self_attn.kv_b_proj.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.self_attention\.linear_kv_up_proj\.layer_norm_weight$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.self_attn.kv_a_layernorm.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    rf"mtp\.layers\.0\.mtp_model_layer\.self_attention\.linear_proj\.{WB}$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.self_attn.o_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    rf"mtp\.layers\.0\.mtp_model_layer\.mlp\.shared_experts\.linear_fc2\.{WB}$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.mlp.shared_experts.down_proj.\g<wb>"],
+            ),
+            # Pre-split MTP shared_experts gate/up (tp_reshard unified fc1 branch
+            # splits shared linear_fc1 into gate_proj/up_proj; just rename).
+            ConvertorRule(
+                re.compile(
+                    rf"mtp\.layers\.0\.mtp_model_layer\.mlp\.shared_experts\.gate_proj\.{WB}$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.mlp.shared_experts.gate_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    rf"mtp\.layers\.0\.mtp_model_layer\.mlp\.shared_experts\.up_proj\.{WB}$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.mlp.shared_experts.up_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    rf"mtp\.layers\.0\.mtp_model_layer\.mlp\.experts\.local_experts\.{EID}\.linear_fc1\.{WB}$"
+                ),
+                TransformType.SPLIT_EXPERT_FC1,
+                [
+                    rf"model.layers.{NL}.mlp.experts.\g<ei>.gate_proj.\g<wb>",
+                    rf"model.layers.{NL}.mlp.experts.\g<ei>.up_proj.\g<wb>",
+                ],
+            ),
+            ConvertorRule(
+                re.compile(
+                    rf"mtp\.layers\.0\.mtp_model_layer\.mlp\.experts\.local_experts\.{EID}\.linear_fc2\.{WB}$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.mlp.experts.\g<ei>.down_proj.\g<wb>"],
+            ),
+            ConvertorRule(
+                re.compile(r"mtp\.layers\.0\.mtp_model_layer\.mlp\.router\.weight$"),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.mlp.gate.weight"],
+            ),
+            ConvertorRule(
+                re.compile(
+                    r"mtp\.layers\.0\.mtp_model_layer\.mlp\.router\.expert_bias$"
+                ),
+                TransformType.SPLIT_NONE,
+                [rf"model.layers.{NL}.mlp.gate.e_score_correction_bias"],
+            ),
         ]
 
     def convert(self, state_dict: dict) -> dict:
@@ -811,8 +1145,14 @@ _MG2HF_CONVERTOR_REGISTRY = {
     SupportedModel.QWEN2_5: Qwen25Convertor,
     SupportedModel.QWEN2_5_VL: Qwen25VLConvertor,
     SupportedModel.QWEN3: Qwen3DenseConvertor,
+    SupportedModel.QWEN3_5: Qwen35Convertor,
     SupportedModel.QWEN3_MOE: Qwen3MoEConvertor,
     SupportedModel.DEEPSEEK_V3: DeepseekV3Convertor,
+    # GLM-4.7-Flash: same MLA+MoE HF weight layout as DeepSeek-V3 (MLA q_a/kv_a/
+    # kv_b projections, experts.E.{gate,up,down}_proj, shared_experts, router
+    # gate+e_score_correction_bias). MTP is off (mtp_num_layers=None). Reuse the
+    # DeepSeek-V3 convertor (verify mg<->hf at e2e weight dump).
+    SupportedModel.GLM4_MOE_LITE: DeepseekV3Convertor,
 }
 
 

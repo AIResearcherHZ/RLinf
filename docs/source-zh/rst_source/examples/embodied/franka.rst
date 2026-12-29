@@ -1,667 +1,514 @@
-Real-World RL
-=============
-
-.. |huggingface| image:: /_static/svg/hf-logo.svg
-   :width: 16px
-   :height: 16px
-   :class: inline-icon
+Franka 在线强化学习
+===================
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/franka_arm_small.jpg
    :align: center
    :width: 80%
+   :alt: 用于真机强化学习的 Franka 机械臂
 
-   基础 RLinf 真机 RL 流程使用的 Franka Emika Panda 机械臂。
-
-使用 RLinf 在 Franka Emika Panda 机械臂上训练和评测真机策略。你将配置控制节点与训练节点，采集示教数据，运行 SAC / RLPD 或 PPO 类训练，并在真实硬件上监控安全的在线更新。
+   用于真机强化学习的 Franka 机械臂。
 
 概览
-----------------------------------------
+----
 
-从相机观测和机器人反馈中训练真机操作策略。
+使用 RLinf 在 Franka 机械臂上训练 CNN policy，涵盖从 SpaceMouse 数据采集到异步在线 RLPD 训练的全流程。默认方案在一台运行 Ubuntu 20.04 或 22.04 的 x86-64 NVIDIA GPU 主机上同时运行 Franky（libfranka 的 Python 绑定）、rollout 与训练，也支持控制机与 GPU 服务器分离的多机部署。
 
 .. grid:: 2 4 4 4
    :gutter: 2
 
-   .. grid-item-card:: 模型
+   .. grid-item-card:: 机器人
       :text-align: center
 
-      CNN policy · OpenPI π₀.₅
+      Franka Emika Panda（Franky）
 
-   .. grid-item-card:: 算法
+   .. grid-item-card:: 传感器与遥操作
       :text-align: center
 
-      SAC · Cross-Q · RLPD · PPO
+      Intel RealSense · SpaceMouse
 
-   .. grid-item-card:: 任务
+   .. grid-item-card:: 流程
       :text-align: center
 
-      Peg insertion · charger · PnP
+      数据采集 → 在线 RLPD（SAC）
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      Franka · RealSense/ZED · gripper
-
-| **你将完成:** 安装控制端依赖 → 采集示教 → 启动 Ray → 发起真机训练 → 观察 ``env/reward`` 和视频.
-| **前置条件:** :doc:`安装 </rst_source/start/installation>` · Franka firmware/libfranka 匹配 · 局域网 · 安全操作员.
+      1× NVIDIA GPU（或控制机 + GPU）
 
 任务
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 24 24
+   :widths: 20 40 40
 
    * - 任务
-     - 配置 / 入口
+     - 配置
      - 说明
-   * - Peg insertion
-     - ``realworld_peginsertion_rlpd_cnn_async``
-     - 在目标末端位姿完成插块插入。
-   * - Charger
-     - ``realworld_charger_sac_cnn_async``
-     - 通过真机奖励反馈完成充电器对齐与插入。
-   * - PnP / eval
-     - ``realworld_pnp_*``
-     - 采集或部署 pick-and-place 类策略。
+   * - 插孔
+     - ``realworld_collect_data``、``realworld_peginsertion_rlpd_cnn_async``
+     - 先用 SpaceMouse 收集演示，再结合演示数据和实时真机交互数据异步训练，并支持 SpaceMouse 人工干预。
 
 观测与动作
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 24
+   :widths: 25 75
 
    * - 字段
      - 说明
-   * - Observation
-     - RGB 相机帧，以及可选机器人状态。
-   * - Action
-     - 6D/7D 连续笛卡尔增量动作，可包含夹爪控制。
-   * - Reward
-     - 任务成功、键盘标注或任务特定稠密反馈。
-   * - Prompt
-     - 使用 VLA 策略时由 env config 提供真机任务文本。
+   * - 观测
+     - 第一个配置相机（``wrist_1``）的 RGB 图像与机器人状态。
+   * - 动作
+     - 6 维笛卡尔位置与旋转增量，夹爪保持闭合。
+   * - 奖励
+     - 末端位姿进入目标容差范围时判定成功。
 
-硬件环境搭建
-----------------------------------------
+硬件与安全准备
+--------------
 
-真实世界实验需要如下硬件组件：
+用有线网口将 Franka 机械臂连到 Ubuntu 20.04 或 22.04 x86-64 主机，再用 USB 连接 Intel RealSense 相机与 SpaceMouse。当前 Linux 账户需具备相机和 SpaceMouse 的 USB 读取权限（SpaceMouse 的 udev 规则见 `SpaceMouse 安装说明 <https://github.com/JakubAndrysek/PySpaceMouse#installation>`_）。
 
-- **机械臂**：Franka Emika Panda 机械臂。
-- **相机**：Intel RealSense 相机（默认）或 Stereolabs ZED 相机。
-- **夹爪**：Franka 夹爪（默认）或 Robotiq 2F-85/2F-140。
-- **计算节点**：一台带有 GPU 的计算机，用于训练 CNN 策略。
-- **机器人控制节点**：一台与机械臂处于同一局域网的小型计算机（不需要 GPU），用于控制 Franka 机械臂。
-- **空间鼠标（可选）**：用于远程操控数据采集或在训练过程中进行人工干预。
-- **GELLO（可选）**：一种关节级遥操作设备，可替代空间鼠标，操控更直观，并原生支持夹爪控制。
-- **VR / PICO（可选）**：通过 PICO 头显和手柄进行 6D 末端遥操作，可替代空间鼠标进行数据采集。
+连接机械臂前，在 Franka Desk（``http://<robot_ip>/desk``）中解锁关节并激活 FCI，同时关闭其他占用 FCI 连接的程序。在 GPU 主机上安装 RLinf 前，先确认 ``nvidia-smi`` 正常工作，否则安装脚本会选择仅 CPU 的 PyTorch。
 
-.. warning::
+.. list-table::
+   :header-rows: 1
+   :widths: 22 43 35
 
-  请确保所有计算机均处于同一局域网络中。
-  机械臂本体只需要与机器人控制节点处于同一局域网即可。
-
-.. note::
-
-   **使用 ZED 相机或 Robotiq 夹爪？** 请参考专门的指南
-   :doc:`franka_zed_robotiq`，了解 SDK 安装、串口设备配置、
-   YAML 配置字段以及数据采集。
-
-   **使用 VR / PICO 遥操作？** 请参考 :doc:`franka_vr`，了解
-   XRoboToolkit、ZeroMQ、PICO wrapper 配置以及操作步骤。
-
-安装
-----------------------------------------
-
-控制节点与训练 / rollout 节点需要安装不同的软件依赖。
-
-机器人控制节点
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-1. 检查 Franka 固件版本
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-在机器人管理网页（一般为 ``http://<robot_ip>/desk``）中，点击 ``SETTINGS`` 选项卡，在 ``DashBoard`` 中查看 ``Control`` 后面的版本号，如下所示。
-请记录该固件版本号，后续步骤会用到。
-
-.. raw:: html
-
-  <div style="flex: 1; text-align: center;">
-      <img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/franka_firmware.png" style="width: 60%;"/>
-  </div>
-.. warning::
-
-  请确保 Franka 固件版本 ``<5.9.0`` 以保证与 serl_franka_controllers 的兼容性。
-  推荐使用固件版本 5.7.2 以获得最佳兼容性。
-
-2. 实时内核安装
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-推荐在实时内核（Real-time Kernel）上运行 Franka 控制程序，以获得更好的实时性。
-请参考 `Franka 官方文档 <https://frankarobotics.github.io/docs/doc/libfranka/docs/real_time_kernel.html>`_ 安装实时内核。
-
-3. 依赖安装
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-A. 克隆 RLinf 仓库
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code:: bash
-
-  # 为了提高国内下载速度，也可以使用：
-  # git clone https://gh-proxy.com/github.com/RLinf/RLinf.git
-  git clone https://github.com/RLinf/RLinf.git
-  cd RLinf
-
-B. 安装依赖
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-**方式 1：Docker 镜像**
-
-使用 Docker 镜像进行实验。
-
-为了从 Docker 容器内访问机器人、相机和空间鼠标设备，建议使用以下附加参数运行容器：
-
-.. code:: bash
-
-  docker run -it --rm \
-    --privileged \
-    --network host \
-    --name rlinf \
-    -v .:/workspace/RLinf \
-    rlinf/rlinf:agentic-rlinf0.4-franka
-    # 为了提高国内下载速度，也可以使用：
-    # docker.1ms.run/rlinf/rlinf:agentic-rlinf0.4-franka
-
-目前该 Docker 镜像包含 libfranka 版本 ``0.10.0``、``0.13.3``、``0.14.1``、``0.15.0`` 和 ``0.18.0``，以及 franka_ros 版本 ``0.10.0``。
-
-这些版本均基于 `Franka 兼容性矩阵 <https://frankarobotics.github.io/docs/compatibility.html>`_ 进行选择。
-请检查你的 Franka 固件版本，并找到与之兼容的 libfranka 版本。
-
-确定兼容的 libfranka 版本后，可以通过运行以下命令在 docker 容器中切换到对应的虚拟环境：
-
-.. code:: bash
-
-   source switch_env franka-<libfranka_version>
-    # 例如，对于 libfranka 版本 0.15.0
-    # source switch_env franka-0.15.0
-
-**方式 2：自定义环境**
-
-安装脚本主要包含两部分内容：
-
-- RLinf 框架及真实世界强化学习训练所需的 Python 依赖；
-- 用于 Franka 控制的 ROS Noetic、libfranka、franka_ros 以及 serl_franka_controllers 等依赖。
+   * - 部署方式
+     - 机器配置
+     - 适用场景
+   * - 单机部署（默认）
+     - 一台 Ubuntu 20.04 或 22.04 GPU 主机运行 Franky 控制、rollout 和训练。
+     - 大多数场景，只需安装和维护一台机器。
+   * - 多机部署（可选）
+     - 独立控制机（无需 GPU）运行 Franky 控制；GPU 服务器运行 actor 与 rollout。
+     - 隔离机械臂控制与训练负载，或 GPU 服务器不在机器人旁边。
 
 .. warning::
 
-  由于 ROS Noetic 的要求，安装脚本目前 **仅支持 Ubuntu 20.04**。
+   每次真机运行均须由操作员全程监控，并确保急停按钮触手可及。固定插销与夹具，清空工作区域，确认复位路径安全。插孔任务会复位到目标上方约 10 cm 处并随机扰动水平位置和偏航角，切勿直接复用其他机器人的目标位姿。
 
-.. warning::
+.. dropdown:: 固件检查与 libfranka 兼容性
 
-  如果你已经手动安装了 ROS Noetic、libfranka、franka_ros 和 serl_franka_controllers，
-  可以在运行安装脚本前设置环境变量 ``export SKIP_ROS=1`` 来跳过这些组件的安装。
+   打开 ``http://<robot_ip>/desk`` 进入 Franka Desk，点击 ``SETTINGS``，记录仪表盘中 ``Control`` 后的固件版本号：
 
-  如果你跳过了这些安装，请务必保证已经在 `~/.bashrc` 中 source 了 ROS 的 setup 脚本（通常位于 ``/opt/ros/noetic/setup.bash``），
-  以及 franka_ros 和 serl_franka_controllers 的 setup 脚本（通常位于 ``<your_catkin_ws>/devel/setup.bash``），
-  同时确保 libfranka 的动态库已经加入 ``LD_LIBRARY_PATH``，或者安装在系统库目录 ``/usr/lib`` 中。
+   .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/franka_firmware.png
+      :align: center
+      :width: 60%
+      :alt: Franka Desk 仪表盘中的 Control 固件版本
 
-  **在每次启动控制节点上的 ray 之前，都需要确保这些环境变量和依赖已经正确加载**，
-  否则可能会导致 Franka 控制相关包无法被正确找到。
+      Franka Desk 中的 Control 固件版本。
 
-.. warning::
+   对照 `Franka 兼容性表 <https://frankarobotics.github.io/docs/compatibility.html>`_ 选定兼容的 libfranka 版本。预编译 Franky wheel 在 x86-64 上内置 libfranka 0.19.0（默认）和 0.15.0；若固件需要其他版本，请使用下方的\ **旧版 ROS 后端（Ubuntu 20.04）**\ 标签。
 
-  目前，ROS Noetic、libfranka 和 franka_ros 的自动安装仅在固件版本 ``>=5.7.2`` 且 ``<5.9.0`` 的 Franka 上进行过测试，
-  该范围内推荐使用 libfranka 版本 ``0.15`` 和 franka_ros 版本 ``0.10``。
+   RLinf 已验证两种组合：固件 5.9.2 + libfranka 0.19.0（标准内核，关闭实时检查）和固件 5.7.2 至 5.9.0 + libfranka 0.15.0（实时内核）。不要仅为匹配示例而修改机器人固件。
 
-  对于其他固件版本，请先参考 `Franka 兼容性矩阵 <https://frankarobotics.github.io/docs/compatibility.html>`_，
-  然后通过设置环境变量 `export LIBFRANKA_VERSION=<version>` 与 `export FRANKA_ROS_VERSION=<version>` 自行指定 libfranka 和 franka_ros 的版本，再运行安装脚本。
+.. dropdown:: 实时内核、NVIDIA 驱动与主机配置（首次准备）
 
-.. note::
+   **1. 安装 PREEMPT_RT 实时内核（推荐）**
 
-  如果安装脚本对你不适用，可参考官方文档 `ROS Noectic 安装说明 <https://wiki.ros.org/noetic/Installation/Ubuntu>`_ ， `Franka 安装说明 <https://frankarobotics.github.io/docs/libfranka/docs/installation.html>`_ ，和 `serl_franka_controllers 安装说明 <https://github.com/rail-berkeley/serl_franka_controllers>`_ 进行手动安装。
+   libfranka 每毫秒发送一次控制指令，PREEMPT_RT 内核可在训练负载下保证 1 kHz 控制周期准时执行。请在宿主机上安装实时内核（容器共享宿主机内核，勿在 Docker 内安装），步骤见 Franka `实时内核指南 <https://frankarobotics.github.io/docs/doc/libfranka/docs/real_time_kernel.html>`_，并保留原内核作为 GRUB 回退项。重启后确认第二条命令输出 ``1``：
 
-执行以下命令安装控制节点依赖：
+   .. code-block:: bash
 
-.. code:: bash
+      uname -r
+      cat /sys/kernel/realtime
 
-  # 为提高国内依赖安装速度，可以添加`--use-mirror`到下面的install.sh命令
+   **2. 在实时内核上构建 NVIDIA 驱动**
 
-  bash requirements/install.sh embodied --env franka
-  source .venv/bin/activate
+   使用匹配当前内核的 ``linux-headers`` 编译 NVIDIA 驱动，并传入 ``IGNORE_PREEMPT_RT_PRESENCE=1`` 跳过 PREEMPT_RT 检查。APT 安装先按 NVIDIA `驱动安装指南 <https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/ubuntu.html>`_ 配置软件源并替换 ``DRIVER_PACKAGE``；已通过 DKMS 安装驱动时执行第二段命令：
 
-训练 / Rollout 节点
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   .. code-block:: bash
 
-A. 克隆 RLinf 仓库
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      # APT 安装
+      sudo env IGNORE_PREEMPT_RT_PRESENCE=1 apt-get install -y DRIVER_PACKAGE
+      sudo reboot
 
-.. code:: bash
+      # 或为已有 DKMS 驱动重新编译内核模块
+      sudo env IGNORE_PREEMPT_RT_PRESENCE=1 dkms autoinstall -k "$(uname -r)"
+      sudo reboot
 
-  # 为了提高国内下载速度，也可以使用：
-  # git clone https://gh-proxy.com/github.com/RLinf/RLinf.git
-  git clone https://github.com/RLinf/RLinf.git
-  cd RLinf
+   重启后确认 ``nvidia-smi`` 能列出 GPU 再安装 RLinf。后续驱动或内核升级重建模块时同样需要传入该环境变量。
 
-B. 安装依赖
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   .. warning::
 
-**方式 1：Docker 镜像**
+      ``IGNORE_PREEMPT_RT_PRESENCE=1`` 仅跳过编译检查，NVIDIA 未正式支持 PREEMPT_RT 内核。若 GPU 不可用，可从 GRUB 切回原内核恢复。
 
-使用 Docker 镜像进行实验。
+   **3. 授予实时调度权限**
 
-.. code:: bash
+   RLinf 启动 Franky 时会锁定控制进程内存、设置 ``SCHED_FIFO`` 优先级 80 并绑核。将当前账户加入 ``realtime`` 用户组并配置 ``/etc/security/limits.d/99-rlinf-realtime.conf``：
 
-  docker run -it --rm --gpus all \
-    --shm-size 20g \
-    --network host \
-    --name rlinf \
-    -v .:/workspace/RLinf \
-    rlinf/rlinf:agentic-rlinf0.4-maniskill_libero
-    # 为了提高国内下载速度，也可以使用：
-    # docker.1ms.run/rlinf/rlinf:agentic-rlinf0.4-maniskill_libero
+   .. code-block:: bash
 
-**方式 2：自定义环境（Custom Environment）**
+      getent group realtime || sudo groupadd realtime
+      sudo usermod -aG realtime "$(id -un)"
+      sudoedit /etc/security/limits.d/99-rlinf-realtime.conf
 
-在本地环境中直接安装依赖：
+   写入以下内容后重新登录，确认 ``ulimit -r`` 输出 ``99`` 且 ``ulimit -l`` 输出 ``unlimited``\ （标准内核同样受益）：
 
-.. code:: bash
+   .. code-block:: text
 
-  # 为提高国内依赖安装速度，可以添加`--use-mirror`到下面的install.sh命令
+      @realtime - rtprio 99
+      @realtime - memlock unlimited
 
-  bash requirements/install.sh embodied --model openvla --env maniskill_libero
-  source .venv/bin/activate
+   **4. 不使用实时内核运行（可选）**
 
-下载模型
-----------------------------------------
+   Franky 默认使用 ``realtime_config: ignore``，在标准内核上仅记录警告即可启动。若希望强制要求 PREEMPT_RT 内核，在硬件配置中与 ``robot_ip`` 同级添加 ``realtime_config: enforce``。
 
-在开始训练之前，需要先下载对应的预训练模型：
+   .. warning::
 
-.. code:: bash
+      在标准内核上，较重的训练负载可能导致 libfranka 错过控制周期并触发 ``communication_constraints_violation`` reflex。开始训练前，应在操作员监控下以目标训练负载验证控制稳定性。
 
-   # 下载模型（两种方式二选一）
-   # 方式 1：使用 git clone
-   git lfs install
-   git clone https://huggingface.co/RLinf/RLinf-ResNet10-pretrained
-   git clone https://huggingface.co/RLinf/RLinf-ResNet10-pretrained
+安装与运行
+----------
 
-   # 方式 2：使用 huggingface-hub
-   # 为了提高国内下载速度，可以添加以下环境变量：
-   # export HF_ENDPOINT=https://hf-mirror.com
-   pip install huggingface-hub
-   hf download RLinf/RLinf-ResNet10-pretrained --local-dir RLinf-ResNet10-pretrained
-   hf download RLinf/RLinf-ResNet10-pretrained --local-dir RLinf-ResNet10-pretrained
+.. include:: _setup_common.rst
 
-下载完成后，请在对应的配置 YAML 文件中正确填写模型路径。
+.. tab-set::
 
-运行
-----------------------------------------
+   .. tab-item:: 单机部署（默认）
 
-前置准备
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      **1. 安装依赖**
 
-**获取任务的目标位姿**
+      克隆仓库并安装 Franka 环境（内置 libfranka 0.19.0，采用 manylinux 2.28 wheel，兼容 Ubuntu 20.04/22.04）：
 
-对于 Peg-insertion 任务，可以使用脚本 `toolkits.realworld_check.test_franka_controller` 获取目标末端位姿。
+      .. code-block:: bash
 
-首先，需要将 Franka 机器人切换到可编程模式，然后手动将机械臂移动到希望的目标位姿。
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
 
-随后，在运行脚本之前，先设置环境变量 ``FRANKA_ROBOT_IP`` 为机器人 IP 地址：
+      若固件需要 0.15.0，在命令前加 ``LIBFRANKA_VERSION=0.15.0``；需要自定义 wheel 时用 ``FRANKY_WHEEL`` 指定 URL 或本地路径；系统 APT 依赖已装好时可追加 ``--no-root``。
 
-.. code-block:: bash
+      **2. 下载权重**
 
-   export FRANKA_ROBOT_IP=<your_robot_ip_address>
+      下载 actor 与 rollout 共用的预训练 ResNet-10 编码器：
 
-然后运行脚本：
+      .. code-block:: bash
 
-.. code-block:: bash
+         hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./models/RLinf-ResNet10-pretrained
 
-   python -m toolkits.realworld_check.test_franka_controller
+      **3. 启动运行**
 
-脚本会提示你输入命令，可以输入 `getpos_euler` 来获取当前末端执行器以欧拉角形式表示的位姿。
+      先检查相机数据流并记录序列号：
 
-数据采集
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      .. code-block:: bash
 
-对于 RLPD 实验，需要先在控制节点上收集一部分初始数据，
-该过程只需在控制节点上运行，不需要其他节点参与。
+         python -m toolkits.realworld_check.test_franka_camera
 
-1. 依次激活虚拟环境并 source franka_ros 与 serl_franka_controllers 的 setup 脚本：
+      在 ``examples/embodiment/config/realworld_collect_data.yaml`` 和 ``examples/embodiment/config/realworld_peginsertion_rlpd_cnn_async.yaml`` 中，更新 ``cluster.node_groups`` 下 ``label: franka`` 对应的机械臂 IP 与相机序列号。
 
-.. code-block:: bash
+      在训练配置中同时将 ``cluster.num_nodes`` 设为 1，保持 ``4090`` 节点组不变（该名称只指代 GPU 节点 0，不限 GPU 型号）：
 
-   source <path_to_your_venv>/bin/activate
-   source <your_catkin_ws>/devel/setup.bash
+      .. code-block:: yaml
 
-2. 修改配置文件 ``examples/embodiment/config/realworld_collect_data.yaml``，
-   将其中 ``robot_ip`` 字段填为你的机器人 IP 地址。
+         - label: franka
+           node_ranks: 0
+           hardware:
+             type: Franka
+             configs:
+               - robot_ip: ROBOT_IP
+                 node_rank: 0
+                 camera_serials: ["CAMERA_SERIAL"]
 
-.. code-block:: yaml
+      用引导模式将插销移至目标插入位姿，在 Franka Desk 中解锁机械臂并启用 FCI，再读取目标位姿（输入 ``getpos_euler``，再输入 ``q`` 释放机械臂）：
 
-  cluster:
-    num_nodes: 1
-    component_placement:
+      .. code-block:: bash
+
+         export FRANKA_ROBOT_IP=192.168.1.10  # 替换为机械臂 IP
+         python -m toolkits.realworld_check.test_franka_controller
+         export FRANKA_TARGET_POSE='[x, y, z, roll, pitch, yaw]'  # 替换全部六个数值
+
+      .. dropdown:: 控制器检查工具更多命令（可选）
+
+         .. list-table::
+            :header-rows: 1
+            :widths: 28 72
+
+            * - 类别
+              - 可用项
+            * - 交互命令
+              - ``getpos``、``getpos_euler``、``getjoint``、``getstate``、``gethand``、``clear``、``home``、``open``、``close``、``q``
+            * - 命令行参数
+              - ``--robot-ip``、``--realtime-config enforce``
+
+      用 SpaceMouse 采集 20 条演示（保存至 ``logs/franka-demo/demo_buffer``，同级可选导出 ``pickle_episode/`` 与 ``lerobot_dataset/``；使用 GELLO 采集见 :doc:`franka_gello`），待采集退出并释放机械臂后启动在线 RLPD 训练：
+
+      .. code-block:: bash
+
+         rlinf collect realworld_collect_data \
+           --log-dir "$PWD/logs/franka-demo" \
+           "env.eval.override_cfg.target_ee_pose=$FRANKA_TARGET_POSE"
+
+         rlinf train realworld_peginsertion_rlpd_cnn_async \
+           "env.train.override_cfg.target_ee_pose=$FRANKA_TARGET_POSE" \
+           "algorithm.demo_buffer.load_path=$PWD/logs/franka-demo/demo_buffer" \
+           "actor.model.model_path=$PWD/models/RLinf-ResNet10-pretrained"
+
+      每次重新采集请更换 ``--log-dir``\ （或 ``RLINF_LOG_DIR``），避免混入不同批次数据。运行中全程监控机械臂，按需用 SpaceMouse 干预；结束时中断启动脚本并等待机械臂停稳。
+
+   .. tab-item:: 多机部署（控制机 + GPU）
+
+      **1. 在两台机器上安装**
+
+      在控制机（无需 GPU，安装脚本自动选择 CPU 版 PyTorch）与 GPU 服务器上安装相同版本的 RLinf、Python 与 Ray：
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --env franka && source .venv/bin/activate
+
+      **2. 采集演示并下载权重**
+
+      先在控制机上按“单机部署”步骤采集演示，再将 ``logs/franka-demo/demo_buffer`` 复制到 GPU 服务器。在 GPU 服务器上下载预训练 ResNet-10 编码器：
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-ResNet10-pretrained --local-dir ./models/RLinf-ResNet10-pretrained
+
+      **3. 启动 Ray 集群并训练**
+
+      在 GPU 服务器上编辑 ``examples/embodiment/config/realworld_peginsertion_rlpd_cnn_async.yaml``：将 ``cluster.num_nodes`` 设为 2，Franka 节点组的 ``node_ranks`` 与硬件条目的 ``node_rank`` 均设为 1（actor 与 rollout 留在节点 0 的 GPU 0 上）。
+
+      .. warning::
+
+         Ray 会在 ``ray start`` 时记录当前终端的 Python 环境与环境变量。两台机器均须先激活 ``.venv`` 并导出 ``RLINF_NODE_RANK``，再执行 ``ray start``。填写两台机器在互通网络上的 IP（不要填机械臂 IP）；存在多张网卡时导出 ``RLINF_COMM_NET_DEVICES`` 指定通信网卡。
+
+      在两台机器上启动 Ray：
+
+      .. code-block:: bash
+
+         # 在 GPU 服务器（head 节点）
+         export RLINF_NODE_RANK=0
+         export HEAD_IP=192.168.10.10
+         ray start --head --port=6379 --node-ip-address="$HEAD_IP"
+
+         # 在控制机（worker 节点）
+         export RLINF_NODE_RANK=1
+         export HEAD_IP=192.168.10.10
+         export CONTROLLER_IP=192.168.10.11
+         ray start --address="$HEAD_IP:6379" --node-ip-address="$CONTROLLER_IP"
+
+      在 GPU 服务器上用 ``ray status`` 确认两个节点均在线后，仅在 GPU 服务器上运行“单机部署”中的训练命令（控制机无需模型权重与 ``demo_buffer``）。多机器人部署见 :doc:`/rst_source/guides/realworld_robot` 与 :doc:`/rst_source/guides/hetero`。
+
+   .. tab-item:: 旧版 ROS 后端（Ubuntu 20.04）
+
+      已有 ROS Noetic 部署，或固件需要 0.15.0、0.19.0 以外的 libfranka 版本时，在 Ubuntu 20.04 宿主机上本地安装 ``franka_ros`` 与 ``serl_franka_controllers`` 后端到独立虚拟环境：
+
+      **1. 安装依赖**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         LIBFRANKA_VERSION=0.15.0 rlinf install embodied --env franka-ros --venv franka-ros && source franka-ros/bin/activate
+
+      安装脚本在 ``franka-ros/franka_catkin_ws`` 编译 libfranka、RLinf 的 ``franka_ros`` 分支及 ``serl_franka_controllers``，并将 ROS 初始化脚本追加到 ``franka-ros/bin/activate``。
+
+      执行 ``rospack find serl_franka_controllers`` 确认编译成功。可用以下环境变量覆盖安装默认值：
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 32 16 52
+
+         * - 环境变量
+           - 默认值
+           - 说明
+         * - ``LIBFRANKA_VERSION``
+           - ``0.15.0``
+           - 与固件匹配的 libfranka 版本。
+         * - ``FRANKA_ROS_VERSION``
+           - ``0.10.0``
+           - 编译的 ``franka_ros`` 版本。
+         * - ``FRANKA_REALTIME_CONFIG``
+           - ``enforce``
+           - 非实时内核设为 ``ignore`` 后重跑安装脚本即可切换，无需重编。
+         * - ``SKIP_ROS``
+           - ``0``
+           - 设为 ``1`` 时复用已有 ROS 与 catkin 安装。
+
+      .. warning::
+
+         设置 ``SKIP_ROS=1`` 时需自行准备 ROS Noetic、libfranka、``franka_ros`` 与 ``serl_franka_controllers``\ （手动安装见 `ROS Noetic <https://wiki.ros.org/noetic/Installation/Ubuntu>`_、`libfranka <https://frankarobotics.github.io/docs/libfranka/docs/installation.html>`_ 与 `serl_franka_controllers <https://github.com/rail-berkeley/serl_franka_controllers>`_）。
+
+         每次启动前（多机部署须在 ``ray start`` 前）source ``/opt/ros/noetic/setup.bash`` 与 catkin ``devel/setup.bash``，同时确保 libfranka 位于 ``LD_LIBRARY_PATH``。
+
+      **2. 配置并运行**
+
+      在 Franka 硬件配置中添加 ``backend: franka_ros``\ （不要在 YAML 中填写 ``realtime_config``，ROS 后端从安装时的 ``FRANKA_REALTIME_CONFIG`` 读取实时模式）：
+
+      .. code-block:: yaml
+
+         configs:
+           - robot_ip: ROBOT_IP
+             node_rank: 0
+             camera_serials: ["CAMERA_SERIAL"]
+             backend: franka_ros
+
+      在已激活的 ``franka-ros`` 环境中检查控制器，随后运行“单机部署”中的采集与训练命令（多机部署按“多机部署”步骤配置 Ray 集群）：
+
+      .. code-block:: bash
+
+         python -m toolkits.realworld_check.test_franka_controller --backend franka_ros
+
+      RLinf 会自动管理 ``roscore``、``roslaunch serl_franka_controllers impedance.launch`` 以及关节复位时的 ``joint.launch``。多机部署时仅控制机需要 ``franka-ros`` 环境，GPU 服务器使用标准 ``franka`` 环境。
+
+      **与 Franky 的差异及 ROS 常见问题：**
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 30 70
+
+         * - 项目
+           - 旧版 ROS 后端说明
+         * - 控制模式
+           - 仅接受笛卡尔位姿目标，关节位置控制需使用 Franky。
+         * - 夹爪
+           - ``gripper_type: franka`` 通过 ``/franka_gripper`` 话题通信，仅在机械臂连接时响应。
+         * - 阻抗增益
+           - 由 ``dynamic_reconfigure`` 控制，YAML 硬件配置中的 ``compliance`` 字段无效。
+         * - 非实时内核报错
+           - 出现 ``Running kernel does not have realtime capabilities`` 时，用 ``FRANKA_REALTIME_CONFIG=ignore`` 重跑安装脚本。
+         * - 机械臂未就绪或 FCI 被占用
+           - 确认 Franka Desk 已激活 FCI 并关闭其他控制程序。崩溃后先 ``ray stop`` 再 ``pkill -f roslaunch``，可用 ``rostopic echo -n 1 /franka_state_controller/franka_states`` 验证状态话题。
+
+.. _franka-motion-settings:
+
+.. dropdown:: 配置机械臂运动（Franky 柔顺控制默认值）
+
+   数据采集、训练、评估、PICO / SpaceMouse 遥操作，以及下发笛卡尔位姿的 GELLO 遥操作，在硬件条目未配置 ``compliance`` 时共用以下 Franky 笛卡尔控制器默认值：
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 30 15 55
+
+      * - 参数
+        - 默认值
+        - 含义
+      * - ``translational_stiffness``
+        - 1000 N/m
+        - 位置误差初始刚度。
+      * - ``rotational_stiffness``
+        - 50 Nm/rad
+        - 姿态误差初始刚度。
+      * - ``translational_clip``
+        - 0.008 m
+        - 计算恢复力矩时的初始位置误差上限。
+      * - ``rotational_clip``
+        - 0.04 rad
+        - 计算恢复力矩时的初始姿态误差上限。
+      * - ``max_step``
+        - 0.03 m
+        - 每次调用目标位置相对上一次指令目标的最大变化量。
+      * - ``max_step_rad``
+        - 0.10 rad
+        - 每次调用目标姿态相对上一次指令目标的最大变化量。
+
+   首次目标以实测位姿为基准限幅。目标变化上限按单次调用生效，误差限幅仅约束控制器力矩计算误差；环境仍会先应用动作缩放与工作空间限制。
+
+   复位时任务可通过 ``compliance_param`` 请求新参数，Franky 默认将刚度上限限制在 1200 N/m 和 80 Nm/rad、误差限幅下限限制在 5 mm 和 0.02 rad（插孔任务复位后采用 5 mm x/y、10 mm z 和 0.02 rad 限幅；``max_step`` 与 ``max_step_rad`` 复位后继续生效）。
+
+   如需覆盖局部参数，在 ``robot_ip`` 同级添加 ``compliance`` 映射（键名拼写错误会在连接前直接报错）：
+
+   .. code-block:: yaml
+
+      compliance:
+        max_step: 0.02
+
+   关节位置指令（如双臂 GELLO 关节遥操作）走关节控制通道，不使用这些笛卡尔参数。
+
+.. dropdown:: 通过键盘标注奖励（可选）
+
+   没有自动位姿成功信号的任务，可在训练配置中启用键盘奖励标注：
+
+   .. code-block:: yaml
+
       env:
-        node_group: franka
-        placement: 0
-    node_groups:
-      - label: franka
-        node_ranks: 0
-        hardware:
-          type: Franka
-          configs:
-            - robot_ip: ROBOT_IP
-              node_rank: 0
+        train:
+          keyboard_reward_wrapper: single_stage  # 或 multi_stage
 
-将配置中的 `target_ee_pose` 字段改为前面步骤中获取到的目标末端位姿：
+   .. list-table::
+      :header-rows: 1
+      :widths: 28 72
 
-.. code-block:: yaml
+      * - 模式
+        - 按键说明
+      * - ``single_stage``
+        - ``a`` 失败，``b`` 中性，``c`` 成功。
+      * - ``multi_stage``
+        - ``a`` / ``b`` / ``c`` 切换奖励阶段，``q`` 输出负奖励。
 
-  env:
-    eval:
-      override_cfg:
-      target_ee_pose: [0.5, 0.0, 0.1, -3.14, 0.0, 0.0]
+   在机器人主机上查找键盘设备、赋权并在启动前导出 ``RLINF_KEYBOARD_DEVICE``\ （多机部署须在 ``ray start`` 前导出）：
 
-4. 运行数据采集脚本：
+   .. code-block:: bash
 
-.. code-block:: bash
+      ls -l /dev/input/by-id/*-event-kbd
+      sudo chmod 666 /dev/input/event20
+      export RLINF_KEYBOARD_DEVICE=/dev/input/event20
 
-   bash examples/embodiment/collect_data.sh
+.. dropdown:: 其他 Franka 工作流（VLA 模型与相关指南）
 
-在采集过程中，可以使用空间鼠标对机器人进行人工干预，以获得更丰富的数据。
+   将 Franka 依赖（含灵巧手依赖）与各 VLA policy 安装到独立虚拟环境：
 
-脚本默认在收集 20 个 episode 后结束（可以通过配置中的 `num_data_episodes` 字段修改），
-采集到的数据会保存在 ``logs/[running-timestamp]/data.pkl`` 路径下。
+   .. code-block:: bash
 
-5. 数据采集完成后，可以将收集到的数据上传到训练 / rollout 节点。
+      # OpenPI
+      rlinf install embodied --model openpi --env franka --venv openpi && source openpi/bin/activate
 
-.. note::
+      # OpenVLA
+      rlinf install embodied --model openvla --env franka --venv openvla && source openvla/bin/activate
 
-   **使用 ZED 相机和 Robotiq 夹爪？** 我们提供了专用的数据采集脚本和配置文件。
-   请参考 :doc:`franka_zed_robotiq` 中的
-   :ref:`数据采集 <franka-zed-robotiq-data-collection-zh>` 章节。
+      # OpenVLA-OFT
+      rlinf install embodied --model openvla-oft --env franka --venv openvla-oft && source openvla-oft/bin/activate
 
-使用 GELLO 进行数据采集
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      # GR00T
+      rlinf install embodied --model gr00t --env franka --venv gr00t && source gr00t/bin/activate
 
-除空间鼠标外，RLinf 还支持使用 `GELLO <https://github.com/wuphilipp/gello_software>`_ 进行遥操作数据采集。
-GELLO 是一种关节级遥操作设备，其运动学结构与 Franka 机械臂一致，操控更直观、精确，并原生支持夹爪控制。
+   相关指南：
 
-**前置条件**
+   - :doc:`franka_gello` 与 :doc:`franka_vr`：GELLO 或 PICO 遥操作。
+   - :doc:`franka_pi0_sft_deploy` 与 :doc:`hg-dagger`：OpenPI policy。
+   - :doc:`franka_reward_model`：学习奖励模型。
+   - :doc:`franka_zed_robotiq` 与 :doc:`franka_dexhand`：其他相机与末端执行器。
+   - :doc:`dual_franka`：双臂控制；:doc:`/rst_source/guides/rtc`：重叠执行动作与推理。
 
-- 安装 ``gello`` 和 ``gello-teleop`` 软件包。详细安装说明请参考 :doc:`franka_gello`。
-- GELLO 设备通过 USB 串口连接到控制节点。
-- 确认 GELLO 串口路径（例如 ``/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTA0OUKN-if00-port0``）。
-  可通过以下命令列出可用串口：
+结果与常见问题
+--------------
 
-  .. code-block:: bash
+在 TensorBoard（``tensorboard --logdir ./logs --port 6006``）中监控 ``env/success_once``、``env/return`` 以及 SAC actor / critic loss；完整日志选项见 :doc:`训练指标 <../../reference/metrics>` 与 :doc:`/rst_source/guides/logger`。下方曲线和视频展示了插孔与充电器任务的代表性训练效果。
 
-     ls /dev/serial/by-id/
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/realworld-curve.png
+   :align: center
+   :width: 100%
 
-**配置**
-
-使用配置文件 ``examples/embodiment/config/realworld_collect_data_gello.yaml``。
-与空间鼠标配置的关键区别如下：
-
-.. code-block:: yaml
-
-   env:
-     eval:
-       use_spacemouse: False
-       use_gello: True
-       gello_port: "/dev/serial/by-id/usb-FTDI_..."  # 替换为你的 GELLO 串口路径
-
-**运行**
-
-.. code-block:: bash
-
-   bash examples/embodiment/collect_data.sh realworld_collect_data_gello
-
-整体流程与空间鼠标采集相同：使用 GELLO 设备操控机器人完成任务，脚本会自动保存成功的 episode。
-
-集群设置
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-在正式开始实验之前，需要先正确地搭建 ray 集群。
-
-.. warning::
-  这一步非常关键，请谨慎操作！任何细微的配置错误，都可能导致依赖缺失或无法正确控制机器人。
-
-RLinf 使用 ray 来管理分布式环境，这意味着：
-当你在某个节点上执行 `ray start` 时，ray 会记录当时的 Python 解释器路径和相关环境变量；
-之后在该节点上由 ray 启动的所有进程都会继承同一套 Python 环境与环境变量。
-
-我们提供了脚本 ``ray_utils/realworld/setup_before_ray.sh``，
-用于在每个节点启动 ray 之前帮助你统一设置环境。你可以根据自己的环境修改该脚本，并在每个节点上 source 它。
-
-该脚本主要负责以下内容：
-
-1. 在使用自定义环境安装方式时，source 正确的虚拟环境，请参考依赖安装部分的说明；
-
-2. 在控制节点上，source franka_ros 与 serl_franka_controllers 的 setup 脚本（通常位于 ``<your_catkin_ws>/devel/setup.bash``），**如果你使用的是 docker 镜像或安装脚本，则在 source 虚拟 Python 环境时已经完成此操作**；
-
-3. 在所有节点上设置 RLinf 相关环境变量：
-
-.. code-block:: bash
-
-   export PYTHONPATH=<path_to_your_RLinf_repo>:$PYTHONPATH
-   export RLINF_NODE_RANK=<node_rank_of_this_node>
-   export RLINF_COMM_NET_DEVICES=<network_device_for_communication> # 如果只有一个网卡可以省略
-
-其中 ``RLINF_NODE_RANK`` 应在集群的 ``N`` 个节点之间设置为 ``0 ~ N-1``，
-用来在配置文件中唯一标识每个节点。
-
-``RLINF_COMM_NET_DEVICES`` 为可选项，仅在机器拥有多个网络设备（例如 ``eth0``、``enp3s0`` 等）时需要设置，
-应当指定提供其他节点可访问 IP 的那块网卡。可以通过 ``ifconfig`` 或 ``ip addr`` 查看。
-
-在完成上述环境设置后，可以按如下方式在各节点上启动 ray：
-
-其中 `<head_node_ip_address>` 为 head 节点的 IP 地址，**必须** 能被集群中其他节点访问。
-
-.. code-block:: bash
-
-   # 在 head 节点（节点 rank 0）上
-   ray start --head --port=6379 --node-ip-address=<head_node_ip_address>
-
-   # 在 worker 节点（节点 rank 1 ~ N-1）上
-   ray start --address='<head_node_ip_address>:6379'
-
-可以通过执行 `ray status` 来检查集群是否已正确启动。
-
-配置文件
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-正式运行实验前，需要根据实际集群与机器人设置修改配置文件
-``examples/embodiment/config/realworld_peginsertion_rlpd_cnn_async.yaml``。
-
-首先，在配置文件中将 ``robot_ip`` 字段设置为机器人 IP 地址，将 ``target_ee_pose`` 字段设置为目标末端位姿。
-
-接着，在 ``rollout`` 与 ``actor`` 部分，将 ``model_path`` 字段修改为前面下载好的预训练模型路径；
-同时，将 ``data.path`` 字段设置为你上传 demo 数据的位置。
-
-无显示器键盘奖励包装器（可选）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-如果你希望通过人工使用物理键盘给奖励打标，可以在 real-world env 配置中启用键盘包装器。
-
-例如，在 ``examples/embodiment/config/realworld_peginsertion_rlpd_cnn_async.yaml`` 中加入：
-
-.. code-block:: yaml
-
-   env:
-     train:
-       keyboard_reward_wrapper: single_stage  # 或 multi_stage
-
-可用模式如下：
-
-- ``single_stage``：按 ``a`` 记失败奖励，按 ``b`` 记中性奖励，按 ``c`` 记成功奖励。
-- ``multi_stage``：按 ``a`` / ``b`` / ``c`` 在不同奖励阶段之间切换，按 ``q`` 输出负奖励。
-
-新的键盘监听器会直接读取 Linux 输入设备，因此需要在控制节点上、执行 ``ray start`` 之前导出 ``RLINF_KEYBOARD_DEVICE``。
-
-首先，查看当前机器上的键盘设备：
-
-.. code-block:: bash
-
-   ls -l /dev/input/by-id/*-event-kbd
-
-该命令会显示稳定的键盘名称以及其对应的 ``eventX`` 设备。例如，``usb-Logitech_USB_Keyboard-event-kbd -> ../event20`` 表示对应的键盘设备是 ``/dev/input/event20``。
-
-开始训练前，先给该 event 设备开放访问权限：
-
-.. code-block:: bash
-
-   chmod 666 /dev/input/event20
-
-然后在启动 ``ray`` 之前，于 shell 或 setup 脚本中导出这个 event 设备：
-
-.. code-block:: bash
-
-   export RLINF_KEYBOARD_DEVICE=/dev/input/event20
-
-如果你使用的是 ``ray_utils/realworld/setup_before_ray.sh``，建议在控制节点的该脚本中加入这条 ``export``，确保 ray 启动的 env 进程能够继承这个环境变量。
-
-检查环境（可选）
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-在启动正式实验前，我们推荐先通过若干测试脚本验证整体环境配置是否正确。
-
-首先，在控制节点上测试相机连接：
-
-.. code-block:: bash
-
-   python -m toolkits.realworld_check.test_franka_camera
-
-然后，通过运行一个 dummy 版本配置来测试基础集群配置。请参照``examples/embodiment/config/realworld_dummy_franka_sac_cnn.yaml``文件添加`env.eval.override_cfg`。
-可以在配置文件中同时将 `env.train.override_cfg` 与 `env.eval.override_cfg` 部分的 `is_dummy` 字段设置为 `True`，
-以启用 dummy 模式。请注意如果启用dummy模式，需要将上面运行 ``toolkits.realworld_check.test_franka_camera.py`` 得到的camera序列号
-填补在 `env.train.override_cfg` 与 `env.eval.override_cfg` 部分的 `camera_serials` 字段。
-
-在 head 节点上运行测试脚本：
-
-.. code-block:: bash
-
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async
-
-运行
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-在完成上述检查之后，即可在 head 节点上启动真实世界训练实验：
-
-.. code-block:: bash
-
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async
-
-进阶：多机器人配置
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-RLinf 支持对多台 Franka 机器人进行统一管理，实现并行数据采集与训练。
-要启用多机器人设置，需要在配置文件的 `node_groups` 部分为每个机器人添加独立的配置。
-
-一个包含两台 Franka 机器人的配置示例位于
-``examples/embodiment/config/realworld_peginsertion_rlpd_cnn_async_2arms.yaml``，如下所示：
-
-.. code-block:: yaml
-
-  cluster:
-  num_nodes: 3 # 1 个训练 / rollout 节点 + 2 个机器人控制节点
-  component_placement:
-    actor:
-      node_group: "4090"
-      placement: 0 # 运行在训练 / rollout 节点的第一个 GPU 上
-    env:
-      node_group: franka
-      placement: 0-1 # 两个 env 分别绑定两个机器人，rank 0 和 rank 1
-    rollout:
-      node_group: "4090"
-      placement: 0:0-1 # 在训练 / rollout 节点第一个 GPU 上运行两个 rollout 进程
-  node_groups:
-    - label: "4090"
-      node_ranks: 0 # 节点 rank 0 为训练 / rollout 节点
-    - label: franka
-      node_ranks: 1-2 # 节点 rank 1 和 2 为两个机器人控制节点
-      hardware:
-        type: Franka
-        configs:
-          - robot_ip: ROBOT_IP_FOR_RANK1
-            node_rank: 1 # 第一个机器人控制节点的 rank
-          - robot_ip: ROBOT_IP_FOR_RANK2
-            node_rank: 2 # 第二个机器人控制节点的 rank
-
-自然地，你可以按照同样的方式扩展到更多的机器人。
-关于此类异构硬件配置语法的更多细节，请参考 :doc:`../../guides/hetero`。
-
-如需在真机上通过与动作块执行重叠来隐藏策略推理延迟，请参考 :doc:`RTC <../../guides/rtc>`。
-
-
-
-可视化与结果
-----------------------------------------
-
-**1. TensorBoard 日志**
-
-.. code-block:: bash
-
-   # 启动 TensorBoard
-   tensorboard --logdir ./logs --port 6006
-
-**2. 关键监控指标**
-
-- **环境指标**:
-
-  - ``env/episode_len``：该回合实际经历的环境步数（单位：step）
-  - ``env/return``：回合总回报
-  - ``env/reward``：环境的 step-level 奖励
-  - ``env/success_once``：回合中至少成功一次标志（0或1）
-
-- **Training Metrics**:
-
-  - ``train/sac/critic_loss``: Q 函数的损失
-  - ``train/critic/grad_norm``: Q 函数的梯度范数
-
-  - ``train/sac/actor_loss``: 策略损失
-  - ``train/actor/entropy``: 策略熵
-  - ``train/actor/grad_norm``: 策略的梯度范数
-
-  - ``train/sac/alpha_loss``: 温度参数的损失
-  - ``train/sac/alpha``: 温度参数的值
-  - ``train/alpha/grad_norm``: 温度参数的梯度范数
-
-  - ``train/replay_buffer/size``: 当前重放缓冲区的大小
-  - ``train/replay_buffer/max_reward``: 重放缓冲区中存储的最大奖励
-  - ``train/replay_buffer/min_reward``: 重放缓冲区中存储的最小奖励
-  - ``train/replay_buffer/mean_reward``: 重放缓冲区中存储的平均奖励
-  - ``train/replay_buffer/std_reward``: 重放缓冲区中存储的奖励标准差
-  - ``train/replay_buffer/utilization``: 重放缓冲区的利用率
-
-真实世界结果
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-以下提供了插块插入任务和充电器任务的演示视频和训练曲线。在 1 小时的训练时间内，机器人能够学习到一套能够持续成功完成任务的策略。
+   真机训练曲线。
 
 .. raw:: html
 
-  <div style="flex: 0.8; text-align: center;">
-      <img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/realworld-curve.png" style="width: 100%;"/>
-      <p><em>训练曲线</em></p>
-    </div>
+   <video controls muted playsinline preload="metadata" width="720">
+     <source src="https://raw.githubusercontent.com/RLinf/misc/main/pic/peg-insertion-compressed.mp4" type="video/mp4">
+   </video>
+   <video controls muted playsinline preload="metadata" width="720">
+     <source src="https://raw.githubusercontent.com/RLinf/misc/main/pic/charger-compressed.mp4" type="video/mp4">
+   </video>
 
-.. raw:: html
+.. list-table::
+   :header-rows: 1
+   :widths: 38 62
 
-  <div style="flex: 1; text-align: center;">
-    <video controls autoplay loop muted playsinline preload="metadata" width="720">
-      <source src="https://raw.githubusercontent.com/RLinf/misc/main/pic/peg-insertion-compressed.mp4" type="video/mp4">
-      Your browser does not support the video tag.
-    </video>
-    <p><em>插块插入（Peg Insertion）</em></p>
-  </div>
-
-.. raw:: html
-
-  <div style="flex: 1; text-align: center;">
-    <video controls autoplay loop muted playsinline preload="metadata" width="720">
-      <source src="https://raw.githubusercontent.com/RLinf/misc/main/pic/charger-compressed.mp4" type="video/mp4">
-      Your browser does not support the video tag.
-    </video>
-    <p><em>充电器插电（Charger）</em></p>
-  </div>
+   * - 现象
+     - 解决方法
+   * - ``torch.cuda.is_available()`` 输出 ``False``
+     - 确认当前内核下 ``nvidia-smi`` 正常（PREEMPT_RT 内核需带 ``IGNORE_PREEMPT_RT_PRESENCE=1`` 重新编译驱动），然后重跑 ``requirements/install.sh``。
+   * - ``Running kernel does not have realtime capabilities``
+     - 切换至 PREEMPT_RT 内核，或使用 Franky 默认的 ``realtime_config: ignore``。
+   * - libfranka 版本不兼容报错
+     - 对照 Franka 兼容性表将 ``LIBFRANKA_VERSION``\ （0.19.0 或 0.15.0）匹配到 Franka Desk 的 ``Control`` 固件版本。
+   * - 触发 ``communication_constraints_violation`` reflex
+     - 标准内核下训练负载导致 1 kHz 控制超时，建议改用 PREEMPT_RT 内核或将机械臂控制拆至独立控制机。
+   * - Franky 阻抗控制器意外停止
+     - RLinf 会上报运动错误并安全停止；排查故障后再重启训练（直接调用 Python 接口时需先断开再重连，仅清除错误不会恢复跟踪）。

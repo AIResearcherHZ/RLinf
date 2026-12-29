@@ -3,25 +3,10 @@
 WideSeek-R1
 ===========
 
-WideSeek-R1 is a lead-agent and subagent framework trained with multi-agent
-reinforcement learning (MARL) for broad information-seeking tasks. It combines
-scalable orchestration and parallel execution through a shared LLM, isolated
-agent contexts, and specialized tools.
-
-On the WideSearch benchmark, WideSeek-R1-4B reaches an item F1 score of
-``40.0%``. This is comparable to single-agent DeepSeek-R1-671B while continuing
-to improve as the number of parallel subagents increases.
-
-For the full method and results, see the
-:doc:`WideSeek-R1 publication <../../../resources/publications/wideseek_r1>`, the
-`project page <https://wideseek-r1.github.io>`__, the
-`paper on arXiv <https://arxiv.org/abs/2602.04634>`__, and the
-`example code in RLinf <https://github.com/RLinf/RLinf/tree/main/examples/agent/wideseek_r1>`__.
+Train and evaluate WideSeek-R1, a lead-agent and parallel-subagent framework for broad information seeking trained with multi-agent reinforcement learning (MARL) on a shared LLM. On WideSearch, WideSeek-R1-4B reaches ``40.0%`` item F1 — matching single-agent DeepSeek-R1-671B while scaling with parallel subagents (:doc:`publication </rst_source/resources/publications/wideseek_r1>`, `project page <https://wideseek-r1.github.io>`__, `arXiv <https://arxiv.org/abs/2602.04634>`__, `code <https://github.com/RLinf/RLinf/tree/main/examples/agent/wideseek_r1>`__).
 
 Overview
 --------
-
-Use this guide as the entry point for WideSeek-R1 setup, training, and evaluation.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -29,192 +14,187 @@ Use this guide as the entry point for WideSeek-R1 setup, training, and evaluatio
    .. grid-item-card:: Model
       :text-align: center
 
-      Qwen3-4B and Qwen3-series dense models
+      Qwen3-4B · Qwen3 dense · WideSeek-R1-4B
 
    .. grid-item-card:: Algorithm
       :text-align: center
 
-      Multi-agent RL for broad information seeking
+      Hybrid Multi-Agent RL (MARL)
 
    .. grid-item-card:: Tools
       :text-align: center
 
-      Online web search or offline Qdrant retrieval
+      Offline Qdrant · Online Serper / Jina
 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      Single-node quick start or multi-node scaling
+      8×H100 + 8×H100 judge (or single-node local judge)
 
-.. contents::
-   :depth: 2
-   :local:
+| **What you'll do:** configure search tools & LLM judge → launch hybrid MARL training → evaluate on WideSearch or standard QA.
+| **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · :doc:`Multi-node guide </rst_source/guides/multi_node>` (optional scaling).
 
-Installation
-------------
+.. _wideseek-r1-setup:
+.. _wideseek-r1-eval:
 
-For the base environment, follow the RLinf
-:doc:`installation guide <../../../start/installation>`.
-
-We recommend the prebuilt Docker image:
-
-.. code-block:: bash
-
-   docker pull rlinf/rlinf:agentic-rlinf0.4-torch2.11.0-sglang0.5.12.post1-vllm0.23.0-megatron0.17.0-te2.17
-
-If you prefer a local environment, install the agentic stack:
-
-.. code-block:: bash
-
-   bash requirements/install.sh agentic
-
-Our startup scripts and configuration files are located in ``examples/agent/wideseek_r1``.
-
-.. list-table::
-   :header-rows: 1
-
-   * - Path
-     - Role
-   * - ``examples/agent/wideseek_r1/config``
-     - YAML configuration files for training and evaluation.
-   * - ``examples/agent/tools/search_local_server_qdrant``
-     - Search engine implementation used by offline tools.
-   * - ``examples/agent/wideseek_r1/run_train.sh`` / ``examples/agent/wideseek_r1/run_eval.sh``
-     - Main entry points for training and evaluation.
-
-Tool Backends
+Setup and Run
 -------------
 
-WideSeek-R1 supports two tool backends:
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images (including FA4 builds for Hopper+) are on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__; ``rlinf install agentic`` auto-selects FA2 on pre-Hopper GPUs and FA4 on Hopper+.
 
-.. list-table::
+.. tab-set::
+
+   .. tab-item:: 1. Tools & Judge
+      :sync: wideseek-tools
+
+      **1. Install**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install agentic && source .venv/bin/activate
+
+      **2. Search Backend**
+
+      Training and standard QA use **offline Qdrant** retrieval; WideSearch evaluation uses **online Serper + Jina** search.
+
+      **Offline Qdrant:** reuse the prebuilt Wiki-2018 server from :doc:`Search-R1 </rst_source/examples/agentic/searchr1/index>` (install ``qdrant-client==1.16.2``, download ``RLinf/Wiki-2018-Corpus`` and ``intfloat/e5-base-v2``, run Qdrant, then launch ``examples/agent/tools/search_local_server_qdrant/launch_local_server.sh`` on port 8000).
+
+      **Online Serper / Jina:** export API keys from `Serper <https://serper.dev>`__ and `Jina AI <https://jina.ai>`__ before launching:
+
+      .. code-block:: bash
+
+         export SERPER_API_KEY=your_serper_api_key
+         export JINA_API_KEY=your_jina_api_key
+
+      **3. LLM Judge**
+
+      Serve `Qwen3-30B-A3B-Instruct-2507 <https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507>`__ via SGLang (default port ``30000``; adjust ``--dp`` for your GPUs), or skip this step and use RLinf's built-in local judge configs (``train_qwen3_hybrid_local_judge`` / ``eval_qwen3_widesearch_local_judge``):
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen3-30B-A3B-Instruct-2507 --local-dir ./Qwen3-30B-A3B-Instruct-2507
+         python3 -m sglang.launch_server --model-path ./Qwen3-30B-A3B-Instruct-2507 \
+           --host 0.0.0.0 --log-level info --context-length 32768 --dp 8
+
+      **4. Quick Check**
+
+      Verify the search backend (``--is_online true`` or ``false``) and external judge server (replace ``127.0.0.1`` with your judge host IP from ``hostname -I``):
+
+      .. code-block:: bash
+
+         python rlinf/agents/wideseek_r1/tools.py --is_online false
+         curl -fsS http://127.0.0.1:30000/health
+
+      .. dropdown:: Online/offline YAML keys, built-in local judge, and multi-node notes
+
+         **Online YAML** (``examples/agent/wideseek_r1/config/``): set ``tools.online: True``, ``tools.use_jina: True``, ``tools.enable_cache: True``, and ``tools.cache_file: "./webpage_cache.json"``.
+
+         **Offline YAML:** set ``tools.online: False``; if Qdrant runs remotely, set ``tools.search.server_addr: "HOST:8000"`` (default ``localhost:8000``).
+
+         **Built-in local judge:** set ``agentloop.use_local_judge: true`` and configure ``rollout_judge`` (see ``examples/agent/wideseek_r1/config/train_qwen3_hybrid_local_judge.yaml`` and ``examples/agent/wideseek_r1/config/eval_qwen3_widesearch_local_judge.yaml``). No separate judge server is needed.
+
+         **Multi-node scaling:** multi-agent generation scales across multiple 8-GPU nodes; see :doc:`Multi-node guide </rst_source/guides/multi_node>`.
+
+   .. tab-item:: 2. Train
+      :sync: wideseek-train
+
+      Ensure offline Qdrant retrieval and the LLM judge are running (or switch to ``train_qwen3_hybrid_local_judge`` on a single 8-GPU host).
+
+      **1. Download**
+
+      Download `Qwen3-4B <https://huggingface.co/Qwen/Qwen3-4B>`__ and `WideSeek-R1-train-data <https://huggingface.co/datasets/RLinf/WideSeek-R1-train-data>`__ (uses ``hybrid_20k.jsonl``; `WideSeek-R1-Corpus <https://huggingface.co/datasets/RLinf/WideSeek-R1-Corpus>`__ is also published for corpus inspection):
+
+      .. code-block:: bash
+
+         hf download Qwen/Qwen3-4B --local-dir ./Qwen3-4B
+         hf download --repo-type dataset RLinf/WideSeek-R1-train-data --local-dir ./WideSeek-R1-train-data
+
+      **2. Launch**
+
+      Launch hybrid MARL training with ``examples/agent/wideseek_r1/config/train_qwen3_hybrid.yaml`` (replace ``127.0.0.1`` with your judge IP):
+
+      .. code-block:: bash
+
+         rlinf train wideseek_r1/train_qwen3_hybrid \
+           rollout.model.model_path=./Qwen3-4B \
+           data.train_data_paths=./WideSeek-R1-train-data/hybrid_20k.jsonl \
+           agentloop.llm_ip=127.0.0.1
+
+      .. dropdown:: Single-source datasets and single-agent workflow
+
+         **Mixed vs single-source data:** ``data.is_hybrid: True`` mixes WideSearch-style and QA data (``hybrid_20k.jsonl``). For single-source sets like width_20k or depth_20k, set ``data.is_hybrid: False`` and match ``data.is_markdown`` (True for width_20k, False for depth_20k).
+
+         **Workflow switch:** set ``agentloop.workflow`` to ``mas`` (multi-agent) or ``sa`` (single-agent, comparable to `ASearcher <https://github.com/inclusionAI/ASearcher>`__).
+
+   .. tab-item:: 3. Evaluate
+      :sync: wideseek-eval
+
+      .. note::
+
+         `WideSeek-R1-4B <https://huggingface.co/RLinf/WideSeek-R1-4b>`__ stores weights in fp16 while its ``config.json`` declares ``bfloat16``. Shipped RLinf configs already set ``rollout.model.precision: fp16``; when serving outside RLinf, pass ``--dtype float16`` to avoid a ~3-point avg@4 drop on WideSearch (55.9 vs 59.0; see `issue #1662 <https://github.com/RLinf/RLinf/issues/1662>`__).
+
+      **1. Download**
+
+      Download the released checkpoint plus `WideSeek-R1-test-data <https://huggingface.co/datasets/RLinf/WideSeek-R1-test-data>`__ (WideSearch) or `ASearcher-test-data <https://huggingface.co/datasets/inclusionAI/ASearcher-test-data>`__ (standard QA):
+
+      .. code-block:: bash
+
+         hf download RLinf/WideSeek-R1-4b --local-dir ./WideSeek-R1-4b
+         hf download --repo-type dataset RLinf/WideSeek-R1-test-data --local-dir ./WideSeek-R1-test-data
+         hf download --repo-type dataset inclusionAI/ASearcher-test-data --local-dir ./ASearcher-test-data
+
+      **2. Launch Evaluation**
+
+      Full WideSearch (200 examples, ``data.data_size=-1``) takes ~7 hours on 8 generation + 8 judge GPUs; set a smaller ``data.data_size`` for a quick check.
+
+      .. code-block:: bash
+
+         # WideSearch (online Serper/Jina tools, data.is_markdown=True)
+         rlinf eval wideseek_r1/eval_qwen3_widesearch \
+           rollout.model.model_path=./WideSeek-R1-4b \
+           data.val_data_paths=./WideSeek-R1-test-data \
+           agentloop.llm_ip=127.0.0.1
+
+         # Standard QA (offline Qdrant tools, data.is_markdown=False)
+         rlinf eval wideseek_r1/eval_qwen3_qa \
+           rollout.model.model_path=./WideSeek-R1-4b \
+           data.val_data_paths=./ASearcher-test-data \
+           agentloop.llm_ip=127.0.0.1
+
+      **3. Score WideSearch**
+
+      Standard QA writes LLM-judge scores directly to ``metric.json``. For final WideSearch benchmark scores, score the saved ``responses/`` directory with `WideSeek-R1-Eval <https://github.com/RLinf/WideSeek-R1-Eval>`__.
+
+      .. dropdown:: Output files, two-engine evaluation, and workflow switch
+
+         **Outputs** (under ``${runner.output_dir}/${runner.experiment_name}``): ``metric.json`` (aggregate metrics and QA judge scores), ``allresult.json`` (multi-turn interaction logs), and ``responses/`` (final answers).
+
+         **Two-engine evaluation** (``examples/agent/wideseek_r1/config/eval_qwen3_qa_2eng.yaml``): set ``rollout.use_fixed_worker: True`` and ``agentloop.fixed_role: worker`` (or planner) to assign separate models via ``rollout.model.model_path`` and ``rollout_fixed_worker.model.model_path``.
+
+         **Workflow switch:** set ``agentloop.workflow`` to ``mas`` (multi-agent) or ``sa`` (single-agent).
+
+Visualization and Results
+-------------------------
+
+Training and evaluation outputs live under ``${runner.output_dir}/${runner.experiment_name}``; run ``tensorboard --logdir ./logs`` or see :doc:`Training metrics </rst_source/reference/metrics>` for logging backends and metric definitions.
+
+.. list-table:: **WideSeek-R1 headline benchmark**
    :header-rows: 1
+   :widths: 30 22 20 28
 
-   * - Backend
-     - Use it for
-   * - :ref:`Offline tools <wideseek-r1-offline-tools>`
-     - Training and standard QA evaluation.
-   * - :ref:`Online tools <wideseek-r1-online-tools>`
-     - WideSearch evaluation.
+   * - Model
+     - Benchmark
+     - Metric
+     - Notes
+   * - WideSeek-R1-4B (MARL)
+     - WideSearch
+     - **40.0% item F1**
+     - Comparable to single-agent DeepSeek-R1-671B; scales with parallel subagents.
 
-See :doc:`Tool Setup <tools>` for the full configuration workflow.
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/wideseek_r1/scaling.png
+   :align: center
+   :width: 85%
 
-Run It
-------
-
-Before running either training or evaluation, start the judge model server.
-WideSeek-R1 uses an LLM judge to provide more reliable feedback than exact-match
-scoring alone.
-
-Judge Model
-~~~~~~~~~~~
-
-The default setup uses
-`Qwen3-30B-A3B-Instruct-2507 <https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507>`__
-as the judge model.
-
-Start the judge server with SGLang:
-
-.. code-block:: bash
-
-   python3 -m sglang.launch_server \
-      --model-path /PATH/TO/Qwen3-30B-A3B-Instruct-2507 \
-      --host 0.0.0.0 \
-      --log-level info \
-      --context-length 32768 \
-      --dp 8
-
-In the main experiments, the judge model was served on 8 H100 GPUs. You can
-reduce or increase ``--dp`` based on your available hardware and throughput
-requirements.
-
-Then obtain the host IP address, for example:
-
-.. code-block:: bash
-
-   hostname -I
-
-Use that IP address in the YAML configuration through the following fields. The default port is ``30000``.
-
-.. code-block:: yaml
-
-   agentloop:
-     llm_ip: LLM_JUDGE_IP
-     llm_port: LLM_JUDGE_PORT
-
-you can test it by:
-
-.. code-block:: bash
-
-   python rlinf/agents/wideseek_r1/utils/sglang_client.py --llm-ip LLM_JUDGE_IP
-
-Using RLinf Built-in Rollout Engine as Judge
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Alternatively, you can use RLinf's built-in rollout engine as the judge instead of an external server. This approach runs the judge LLM within the RLinf framework, which can be more convenient for local development and testing.
-
-To use the built-in rollout engine as judge, set the following configuration in your YAML file:
-
-.. code-block:: yaml
-
-   agentloop:
-     use_local_judge: true  # Enable local judge within RLinf framework
-
-Then configure the rollout_judge section with your desired model and settings:
-
-.. code-block:: yaml
-
-   rollout_judge:
-     group_name: "RolloutJudgeGroup"
-     gpu_memory_utilization: 0.5
-     model:
-       model_type: qwen3
-       model_path: /PATH/TO/YOUR/JUDGE/MODEL  # Replace with actual path
-       precision: fp16
-     rollout_backend: sglang
-     tensor_parallel_size: 1
-     pipeline_parallel_size: 1
-     max_running_requests: 64
-
-Example configuration files using the built-in judge can be found in:
-
-.. list-table::
-   :header-rows: 1
-
-   * - Config
-     - Purpose
-   * - ``examples/agent/wideseek_r1/config/train_qwen3_hybrid_local_judge.yaml``
-     - Train with the local judge.
-   * - ``examples/agent/wideseek_r1/config/eval_qwen3_widesearch_local_judge.yaml``
-     - Evaluate WideSearch with the local judge.
-
-When using the built-in judge, you don't need to start a separate judge server. The judge model will be loaded and managed by RLinf's rollout engine.
-
-Multi-node
-~~~~~~~~~~~~
-
-Since multi-agent generation incurs substantial time overhead, training and evaluation on a single machine with eight GPUs can significantly slow down experiments; therefore,
-WideSeek-R1 supports multi-node training and evaluation. Please refer to :doc:`../../../guides/multi_node`.
-
-Next Steps
-~~~~~~~~~~
-
-.. list-table::
-   :header-rows: 1
-
-   * - Page
-     - Next step
-   * - :doc:`Tool Setup <tools>`
-     - Configure offline and online tool backends.
-   * - :doc:`Training <train>`
-     - Run the full training procedure.
-   * - :doc:`Evaluation <eval>`
-     - Run the full evaluation procedure.
-
-.. toctree::
-   :hidden:
-   :maxdepth: 2
-
-   tools
-   train
-   eval
+   WideSeek-R1-4B performance scaling on WideSearch with parallel subagents (full ablations in :doc:`WideSeek-R1 publication </rst_source/resources/publications/wideseek_r1>`).

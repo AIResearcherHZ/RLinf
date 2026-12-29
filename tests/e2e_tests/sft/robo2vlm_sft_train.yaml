@@ -12,12 +12,13 @@ cluster:
     actor: all
 
 runner:
+  type: sft/vlm
   task_type: sft
   logger:
     log_path: ${runner.output_dir}/${runner.experiment_name}
     project_name: rlinf
     experiment_name: ${runner.experiment_name}
-    logger_backends: ["tensorboard"] # wandb, swanlab
+    logger_backends: null # tensorboard, wandb, swanlab
 
   # sft runner use the len(dataset) as one epoch
   max_epochs: -1
@@ -54,7 +55,7 @@ actor:
   seed: 42
 
   model:
-    model_type: "qwen2.5_vl"
+    model_type: "qwen3_vl"
     precision: fp32
     model_path: "/workspace/dataset/Qwen3-VL-4B-Instruct-Robo2vlm-sft/"
     is_lora: False

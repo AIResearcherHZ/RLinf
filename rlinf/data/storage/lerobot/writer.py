@@ -12,13 +12,144 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LeRobot dataset writer for saving rollout data."""
+"""Write LeRobot datasets from rollout frames or encoded episodes."""
 
 import gc
-from typing import Any
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from io import BytesIO
+from pathlib import Path
+from types import MethodType
+from typing import TYPE_CHECKING, Any, Optional
+
+import numpy as np
 
 from rlinf.data.storage.lerobot.compat import add_frame_to_dataset
 from rlinf.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from datasets import Features
+    from lerobot.common.datasets.lerobot_dataset import LeRobotDatasetMetadata
+
+
+def _write_png(image: Any, fpath: Any) -> None:
+    """Write one RGB image as a lossless PNG."""
+    import cv2
+
+    if hasattr(image, "detach"):
+        image = image.detach().cpu().numpy()
+    image = np.asarray(image)
+    if image.shape[0] == 3:
+        image = image.transpose(1, 2, 0)
+    if image.dtype != np.uint8:
+        if image.min() < 0 or image.max() > 1:
+            raise ValueError("Floating-point images must be in [0, 1].")
+        image = (image * 255).astype(np.uint8)
+    # Uncompressed, because compressing three views at the recording rate
+    # costs more CPU than the control machine has. These bytes are what the
+    # dataset keeps: saving an episode embeds them into parquet unchanged.
+    if not cv2.imwrite(
+        str(fpath),
+        cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
+        [cv2.IMWRITE_PNG_COMPRESSION, 0],
+    ):
+        raise OSError(f"Failed to write recording image: {fpath}")
+
+
+def _write_episode_parquet(
+    path: Path, features: "Features", columns: dict[str, Any]
+) -> None:
+    import datasets
+    import pyarrow.parquet as pq
+    from datasets.table import embed_table_storage
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(".parquet.tmp")
+    try:
+        with pq.ParquetWriter(temporary_path, features.arrow_schema) as writer:
+            # Bound embedded image bytes, including incompressible RGB frames.
+            for start in range(0, len(columns["index"]), 16):
+                batch = datasets.Dataset.from_dict(
+                    {key: columns[key][start : start + 16] for key in features},
+                    features=features,
+                )
+                table = embed_table_storage(batch.data.table)
+                writer.write_table(table)
+                del table, batch
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _save_episode_table(dataset, episode_buffer: dict, episode_index: int) -> None:
+    """Write LeRobot v2 rows in small batches without retaining past episodes."""
+    path = dataset.root / dataset.meta.get_data_file_path(ep_index=episode_index)
+    _write_episode_parquet(path, dataset.hf_features, episode_buffer)
+
+
+def _embedded_image_stats(images: list[bytes]) -> dict[str, np.ndarray]:
+    from lerobot.common.datasets.compute_stats import (
+        auto_downsample_height_width,
+        get_feature_stats,
+        sample_indices,
+    )
+    from PIL import Image
+
+    samples = []
+    for index in sample_indices(len(images)):
+        with Image.open(BytesIO(images[index])) as image:
+            array = np.asarray(image.convert("RGB")).transpose(2, 0, 1)
+            samples.append(auto_downsample_height_width(array))
+    stats = get_feature_stats(np.stack(samples), axis=(0, 2, 3), keepdims=True)
+    return {
+        key: value if key == "count" else value.squeeze(0) / 255.0
+        for key, value in stats.items()
+    }
+
+
+def write_embedded_episode(
+    metadata: "LeRobotDatasetMetadata",
+    columns: dict[str, np.ndarray],
+    images: dict[str, list[bytes]],
+    task: str,
+) -> None:
+    """Append one fixed-rate LeRobot v2.1 episode with embedded RGB images.
+
+    Args:
+        metadata: Destination dataset metadata with the declared feature schema.
+        columns: Aligned per-frame data for the declared non-image features.
+        images: Encoded RGB frames for each declared image feature.
+        task: Language instruction shared by all frames in the episode.
+    """
+    from lerobot.common.datasets.compute_stats import compute_episode_stats
+    from lerobot.common.datasets.utils import get_hf_features_from_features
+
+    lengths = {key: len(values) for key, values in {**columns, **images}.items()}
+    if len(set(lengths.values())) != 1 or 0 in lengths.values():
+        raise ValueError(f"Expected aligned, nonempty episode columns, got {lengths}.")
+    num_frames = next(iter(lengths.values()))
+    episode_index = metadata.total_episodes
+    frame_indices = np.arange(num_frames, dtype=np.int64)
+    task_index = metadata.get_task_index(task)
+    if task_index is None:
+        metadata.add_task(task)
+        task_index = metadata.get_task_index(task)
+    columns = {
+        **columns,
+        "index": frame_indices + metadata.total_frames,
+        "frame_index": frame_indices,
+        "episode_index": np.full(num_frames, episode_index, dtype=np.int64),
+        "task_index": np.full(num_frames, task_index, dtype=np.int64),
+        "timestamp": (frame_indices / metadata.fps).astype(np.float32),
+    }
+    stats = compute_episode_stats(columns, metadata.features)
+    stats.update({key: _embedded_image_stats(value) for key, value in images.items()})
+    path = metadata.root / metadata.get_data_file_path(episode_index)
+    features = get_hf_features_from_features(metadata.features)
+    image_columns = {
+        key: [{"bytes": value} for value in data] for key, data in images.items()
+    }
+    _write_episode_parquet(path, features, {**columns, **image_columns})
+    metadata.save_episode(episode_index, num_frames, [task], stats)
 
 
 def _silence_hf_datasets_progress_bars() -> None:
@@ -55,6 +186,8 @@ class LeRobotDatasetWriter:
         """Initialize the writer."""
         self.dataset = None
         self.logger = get_logger()
+        self._image_pool: Optional[ThreadPoolExecutor] = None
+        self._pending_images: list[Future] = []
 
     def create(
         self,
@@ -72,6 +205,7 @@ class LeRobotDatasetWriter:
         extra_view_image_keys: dict[str, tuple[int, ...]] | None = None,
         has_intervene_flag: bool = True,
         has_segment_id: bool = False,
+        has_expert_executed: bool = False,
     ) -> None:
         """
         Create a new LeRobot dataset.
@@ -99,6 +233,7 @@ class LeRobotDatasetWriter:
             has_segment_id: Whether to include per-frame ``segment_id``
                 (uint8, shape ``(1,)``) in auto-generated features. Used for
                 in-episode sub-task boundaries set by KeyboardStartEndWrapper.
+            has_expert_executed: Record whether the expert acted at each step.
 
         """
 
@@ -132,12 +267,12 @@ class LeRobotDatasetWriter:
                     "names": ["is_success"],
                 },
             }
-            if has_intervene_flag:
-                features["intervene_flag"] = {
-                    "dtype": "bool",
-                    "shape": (1,),
-                    "names": ["intervene_flag"],
-                }
+            for key, enabled in (
+                ("intervene_flag", has_intervene_flag),
+                ("expert_executed", has_expert_executed),
+            ):
+                if enabled:
+                    features[key] = {"dtype": "bool", "shape": (1,), "names": [key]}
             if has_segment_id:
                 features["segment_id"] = {
                     "dtype": "uint8",
@@ -170,6 +305,90 @@ class LeRobotDatasetWriter:
             image_writer_threads=image_writer_threads,
             image_writer_processes=image_writer_processes,
         )
+        if hasattr(self.dataset, "_save_episode_table"):
+            # LeRobot v2 normally concatenates all embedded episodes in RAM.
+            # This instance only records; keep upstream metadata/stats handling
+            # but replace its table writer. Other dataset instances are untouched.
+            #
+            # These are LeRobot-internal hooks, pinned by LEROBOT_COMMIT in
+            # requirements/install.sh. Re-verify them (and the guards below)
+            # whenever that pin moves.
+            self.dataset._save_episode_table = MethodType(
+                _save_episode_table, self.dataset
+            )
+            self.dataset.hf_dataset = None
+            if image_writer_threads == 0 and image_writer_processes == 0:
+                # No upstream writer: this one writes each frame's views at
+                # once, a thread per view, rather than one after another.
+                views = sum(
+                    spec["dtype"] in ("image", "video") for spec in features.values()
+                )
+                self._image_pool = ThreadPoolExecutor(
+                    max_workers=max(1, views), thread_name_prefix="lerobot_image"
+                )
+                self.dataset._save_image = self._queue_image
+
+    def _queue_image(self, image: Any, fpath: Any) -> None:
+        """Start writing one image; :meth:`_wait_images` collects it."""
+        self._pending_images.append(self._image_pool.submit(_write_png, image, fpath))
+
+    def _wait_images(self) -> None:
+        """Wait for every image started so far, then raise the first failure."""
+        pending, self._pending_images = self._pending_images, []
+        wait(pending)
+        for future in pending:
+            future.result()
+
+    def add_frame(self, frame_data: dict[str, Any]) -> None:
+        """Stream one frame into the in-progress episode buffer.
+
+        The frame's images are on disk when this returns; only small
+        per-frame fields stay in memory. Pair with :meth:`save_episode` to
+        close out the episode.
+
+        Args:
+            frame_data: Same per-frame dict as the entries of the list taken
+                by :meth:`add_episode`.
+        """
+        if self.dataset is None:
+            raise RuntimeError("Dataset not created. Call create() first.")
+        add_frame_to_dataset(self.dataset, frame_data)
+        self._wait_images()
+        if self.dataset.image_writer is not None:
+            # The upstream image queue is unbounded. Drain this frame's views
+            # before accepting another; CollectEpisode supplies bounded async I/O.
+            self.dataset.image_writer.wait_until_done()
+
+    def save_episode(self, is_success: Optional[bool] = None) -> int:
+        """Save the episode accumulated through :meth:`add_frame` calls.
+
+        Args:
+            is_success: When given, overwrite every frame's ``is_success``
+                entry with this episode-level value and mark the last frame
+                ``done``. This lets streaming callers stamp the outcome that
+                only becomes known after the final frame was added.
+
+        Returns:
+            The number of frames saved; ``0`` when no episode was in progress.
+        """
+        if self.dataset is None:
+            raise RuntimeError("Dataset not created. Call create() first.")
+        episode_buffer = getattr(self.dataset, "episode_buffer", None)
+        if not episode_buffer or not episode_buffer.get("size"):
+            self.logger.warning("save_episode called with no frames; skipping.")
+            return 0
+        size = episode_buffer["size"]
+        if is_success is not None:
+            if "is_success" in episode_buffer:
+                episode_buffer["is_success"] = [
+                    np.array([is_success], dtype=bool) for _ in range(size)
+                ]
+            if "done" in episode_buffer:
+                episode_buffer["done"][-1] = np.array([True], dtype=bool)
+        self._normalize_scalar_episode_fields()
+        self.dataset.save_episode()
+        self.logger.info(f"Saved streaming episode with {size} frames.")
+        return size
 
     def add_episode(self, episode_data: list[dict[str, Any]]) -> None:
         """
@@ -196,11 +415,34 @@ class LeRobotDatasetWriter:
             return
         for frame_data in episode_data:
             add_frame_to_dataset(self.dataset, frame_data)
+        self._wait_images()
 
+        self._normalize_scalar_episode_fields()
         self.dataset.save_episode()
         self.logger.info(
             f"Saved episode with {len(episode_data)} frames, task: '{episode_data[0].get('task', 'N/A')}'"
         )
+
+    def _normalize_scalar_episode_fields(self) -> None:
+        """Convert one-element arrays to Python scalars for HF ``Value`` fields."""
+        if self.dataset is None:
+            return
+        from datasets.features import Value
+
+        features = getattr(self.dataset, "hf_features", {})
+        episode_buffer = getattr(self.dataset, "episode_buffer", {})
+        for name, feature in features.items():
+            if not isinstance(feature, Value) or name not in episode_buffer:
+                continue
+            values = episode_buffer[name]
+            if not isinstance(values, list):
+                continue
+            episode_buffer[name] = [
+                value.item()
+                if isinstance(value, np.ndarray) and value.size == 1
+                else value
+                for value in values
+            ]
 
     def finalize(self) -> None:
         """Finalize the dataset and properly clean up all resources."""
@@ -220,13 +462,22 @@ class LeRobotDatasetWriter:
             self.dataset.image_writer.stop()
             self.dataset.image_writer = None
 
-        if hasattr(self.dataset, "episode_buffer"):
-            self.dataset.episode_buffer = None
+        if self._image_pool is not None:
+            self._image_pool.shutdown(wait=True)
+            self._image_pool = None
 
-        if hasattr(self.dataset, "hf_dataset"):
-            self.dataset.hf_dataset = None
+        # LeRobot v3 buffers episode metadata and Parquet footers until finalize.
+        try:
+            finalize = getattr(self.dataset, "finalize", None)
+            if finalize is not None:
+                finalize()
+        finally:
+            if hasattr(self.dataset, "episode_buffer"):
+                self.dataset.episode_buffer = None
 
-        del self.dataset
-        self.dataset = None
-        gc.collect()
+            if hasattr(self.dataset, "hf_dataset"):
+                self.dataset.hf_dataset = None
+
+            self.dataset = None
+            gc.collect()
         self.logger.info("Dataset finalized.")

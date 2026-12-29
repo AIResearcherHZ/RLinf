@@ -1,5 +1,5 @@
-Execution Model
-===============
+Execution
+=========
 
 Use these concepts when you need to understand how an RLinf job runs and how
 workers exchange work.
@@ -20,8 +20,16 @@ workers exchange work.
      - The cluster abstraction and resource model.
    * - :doc:`Channel <../channel>`
      - Asynchronous channels for inter-worker data exchange.
-   * - :doc:`Collective Communication <../collective>`
-     - Collective operations and asynchronous work handles.
+   * - :doc:`Trajectory Collector <../trajectory_collector>`
+     - Chunk ownership, accumulation, and Actor output for embodied algorithms.
+   * - :doc:`Session Server Architecture <../session_server_architecture>`
+     - Unified rollout data plane for multi-turn agentic and embodied workflows.
+   * - :doc:`Connection and P2P Communication <../collective>`
+     - Symmetric connections, dual-plane P2P/broadcast transfers, and async work handles.
+   * - :doc:`HTTP Transport <../http_transport>`
+     - Standard HTTP endpoints that automatically switch to shared memory, TCP, IPC, or CCL for RLinf clients.
+   * - :doc:`Environment Server and Sandboxes <../env_server>`
+     - Unified client-server runtime, multi-instance GPU sharing, and process, workspace, and container sandboxes.
 
 .. toctree::
    :hidden:
@@ -31,4 +39,8 @@ workers exchange work.
    Worker and WorkerGroup <../worker>
    Cluster <../cluster>
    Channel <../channel>
-   Collective Communication <../collective>
+   Trajectory Collector <../trajectory_collector>
+   Session Server Architecture <../session_server_architecture>
+   Connection and P2P Communication <../collective>
+   HTTP Transport <../http_transport>
+   Environment Server and Sandboxes <../env_server>

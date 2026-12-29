@@ -16,7 +16,8 @@ import math
 import os
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import torch
@@ -24,6 +25,245 @@ import torch.distributed
 
 if TYPE_CHECKING:
     from rlinf.data.schema.embodied_types import Trajectory
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+
+@dataclass
+class VersionedTrajectoryRecord:
+    """Per-trajectory weight-version record for staleness statistics.
+
+    One record per trajectory in a training step; groups are identified by
+    `group_index` (unique within the step after the caller offsets it by rank).
+    """
+
+    group_index: int
+    earliest_version: int
+    completion_version: int
+    generated_tokens: int
+    call_count: int
+    cross_version_calls: int
+    reward: float
+    token_weighted_version_start_sum: int
+
+
+def compute_staleness_metrics(
+    records: Sequence[VersionedTrajectoryRecord], version: int
+) -> dict[str, float]:
+    """Compute weight-staleness and scheduling metrics for one training step.
+
+    `version` is the actor weight version at step start. Group earliest
+    version is the minimum earliest_version in the group, group completion
+    version the maximum completion_version; group staleness is
+    `version - group earliest version` and decomposes into
+    `version_span + queue_steps` (completion - earliest, version - completion).
+    """
+    metrics: dict[str, float] = {}
+    if not records:
+        return metrics
+
+    group_earliest: dict[int, int] = {}
+    group_completion: dict[int, int] = {}
+    group_rewards: dict[int, list[float]] = {}
+    for record in records:
+        group_earliest[record.group_index] = min(
+            group_earliest.get(record.group_index, record.earliest_version),
+            record.earliest_version,
+        )
+        group_completion[record.group_index] = max(
+            group_completion.get(record.group_index, record.completion_version),
+            record.completion_version,
+        )
+        group_rewards.setdefault(record.group_index, []).append(record.reward)
+
+    num_groups = len(group_earliest)
+    group_staleness = {
+        group_index: version - earliest
+        for group_index, earliest in group_earliest.items()
+    }
+    version_spans = [
+        group_completion[group_index] - group_earliest[group_index]
+        for group_index in group_earliest
+    ]
+    queue_steps = [
+        version - group_completion[group_index] for group_index in group_earliest
+    ]
+
+    total_generated_tokens = sum(record.generated_tokens for record in records)
+    # Keys follow the embodied `data_staleness_{diff}/ratio` naming; one
+    # entry per occurring staleness value, counted in groups not records.
+    staleness_group_counts: dict[int, int] = {}
+    staleness_tokens: dict[int, int] = {}
+    for staleness in group_staleness.values():
+        staleness_group_counts[staleness] = staleness_group_counts.get(staleness, 0) + 1
+    for record in records:
+        staleness_tokens[group_staleness[record.group_index]] = staleness_tokens.get(
+            group_staleness[record.group_index], 0
+        ) + (record.generated_tokens)
+    for k, group_count in sorted(staleness_group_counts.items()):
+        metrics[f"data_staleness_{k}/ratio"] = group_count / num_groups
+    if total_generated_tokens > 0:
+        for k, token_count in sorted(staleness_tokens.items()):
+            metrics[f"data_staleness_{k}/token_ratio"] = token_count / (
+                total_generated_tokens
+            )
+
+    metrics["data_staleness/mean"] = sum(group_staleness.values()) / num_groups
+    metrics["data_staleness/max"] = max(group_staleness.values())
+    # Token-weighted average version of the calls that produced the data,
+    # for contrast with the earliest-version based staleness above; with no
+    # generated tokens it is undefined and left out, like the token ratios.
+    if total_generated_tokens > 0:
+        token_weighted_version = (
+            sum(record.token_weighted_version_start_sum for record in records)
+            / total_generated_tokens
+        )
+        metrics["data_staleness/token_mean"] = version - token_weighted_version
+    metrics["version_span/mean"] = sum(version_spans) / num_groups
+    metrics["version_span/max"] = max(version_spans)
+    metrics["queue_steps/mean"] = sum(queue_steps) / num_groups
+    metrics["queue_steps/max"] = max(queue_steps)
+
+    total_calls = sum(record.call_count for record in records)
+    cross_version_calls = sum(record.cross_version_calls for record in records)
+    metrics["cross_version_call_ratio"] = (
+        cross_version_calls / total_calls if total_calls else 0.0
+    )
+
+    if len(records) >= 4:
+        # Quartiles over trajectories by generated tokens (q1 shortest).
+        sorted_records = sorted(records, key=lambda record: record.generated_tokens)
+        base, remainder = divmod(len(sorted_records), 4)
+        quartile_sizes = [base + (offset < remainder) for offset in range(4)]
+        quartile_start = 0
+        for quartile, size in enumerate(quartile_sizes, start=1):
+            quartile_records = sorted_records[quartile_start : quartile_start + size]
+            metrics[f"data_staleness/length_q{quartile}"] = sum(
+                version - record.earliest_version for record in quartile_records
+            ) / max(len(quartile_records), 1)
+            quartile_start += size
+
+    metrics["equal_reward_group_ratio"] = (
+        sum(1 for rewards in group_rewards.values() if len(set(rewards)) == 1)
+        / num_groups
+    )
+    metrics["zero_reward_group_ratio"] = (
+        sum(1 for rewards in group_rewards.values() if all(r == 0 for r in rewards))
+        / num_groups
+    )
+
+    return metrics
+
+
+def extract_versioned_trajectory_records(
+    rollout_results: Sequence["DynamicRolloutResult"],
+) -> Optional[list[VersionedTrajectoryRecord]]:
+    """Extract per-trajectory weight-version records from rollout results.
+
+    Returns None when any result lacks versions (synchronous training).
+    Group indices are the position of each result in the local list, so they
+    are unique within a rank; :func:`compute_dp_staleness_metrics` offsets
+    them per rank after gathering.
+    """
+    records: list[VersionedTrajectoryRecord] = []
+    for result_index, rollout_result in enumerate(rollout_results):
+        if (
+            rollout_result is None
+            or rollout_result.version_start is None
+            or rollout_result.version_end is None
+        ):
+            return None
+        num_trajectories = (
+            max(rollout_result.idx_to_traj) + 1 if rollout_result.idx_to_traj else 0
+        )
+        earliest_versions: list[Optional[int]] = [None] * num_trajectories
+        completion_versions: list[Optional[int]] = [None] * num_trajectories
+        generated_tokens = [0] * num_trajectories
+        call_counts = [0] * num_trajectories
+        cross_version_calls = [0] * num_trajectories
+        turn_rewards = [0.0] * num_trajectories
+        turn_counts = [0] * num_trajectories
+        token_weighted_version_start_sums = [0] * num_trajectories
+        for turn_index, traj_index in enumerate(rollout_result.idx_to_traj):
+            turn_tokens = rollout_result.response_lengths[turn_index]
+            version_start = rollout_result.version_start[turn_index]
+            version_end = rollout_result.version_end[turn_index]
+            earliest_versions[traj_index] = (
+                version_start
+                if earliest_versions[traj_index] is None
+                else min(earliest_versions[traj_index], version_start)
+            )
+            completion_versions[traj_index] = (
+                version_end
+                if completion_versions[traj_index] is None
+                else max(completion_versions[traj_index], version_end)
+            )
+            generated_tokens[traj_index] += turn_tokens
+            call_counts[traj_index] += 1
+            cross_version_calls[traj_index] += int(version_start != version_end)
+            turn_rewards[traj_index] += rollout_result.rewards[turn_index]
+            turn_counts[traj_index] += 1
+            token_weighted_version_start_sums[traj_index] += version_start * turn_tokens
+        for traj_index in range(num_trajectories):
+            records.append(
+                VersionedTrajectoryRecord(
+                    group_index=result_index,
+                    earliest_version=earliest_versions[traj_index],
+                    completion_version=completion_versions[traj_index],
+                    generated_tokens=generated_tokens[traj_index],
+                    call_count=call_counts[traj_index],
+                    cross_version_calls=cross_version_calls[traj_index],
+                    reward=turn_rewards[traj_index] / max(turn_counts[traj_index], 1),
+                    token_weighted_version_start_sum=(
+                        token_weighted_version_start_sums[traj_index]
+                    ),
+                )
+            )
+    return records
+
+
+def compute_dp_staleness_metrics(
+    rollout_results: Sequence["DynamicRolloutResult"],
+    version: Optional[int],
+    dp_group: Optional[torch.distributed.ProcessGroup],
+) -> Optional[dict[str, float]]:
+    """Compute staleness metrics over all DP ranks, or None to skip.
+
+    Model-parallel ranks hold broadcast copies of the same results, so records
+    are gathered only across ``dp_group`` and group indices are offset by rank
+    to stay unique. If any DP rank lacks versions, all ranks skip (the
+    has-version flag is gathered first).
+    """
+    if version is None or dp_group is None:
+        return None
+
+    local_records = extract_versioned_trajectory_records(rollout_results)
+    dp_world_size = torch.distributed.get_world_size(dp_group)
+    has_version_list: list[Optional[bool]] = [None] * dp_world_size
+    torch.distributed.all_gather_object(
+        has_version_list, local_records is not None, group=dp_group
+    )
+    if not all(flag is True for flag in has_version_list):
+        return None
+
+    local_records = local_records or []
+    records_by_rank: list[Optional[list[VersionedTrajectoryRecord]]] = [
+        None
+    ] * dp_world_size
+    torch.distributed.all_gather_object(records_by_rank, local_records, group=dp_group)
+    # Offset group indices by the number of records on preceding ranks
+    # (deterministic on every rank) so groups from different DP ranks stay
+    # distinct.
+    all_records: list[VersionedTrajectoryRecord] = []
+    group_index_offset = 0
+    for rank_records in records_by_rank:
+        for record in rank_records:
+            all_records.append(
+                replace(record, group_index=group_index_offset + record.group_index)
+            )
+        group_index_offset += (
+            max((record.group_index for record in rank_records), default=-1) + 1
+        )
+    return compute_staleness_metrics(all_records, version)
 
 
 def mean_bool_tensor_rate(
@@ -164,6 +404,88 @@ CRITIC_EXPLAINED_VARIANCE_STAT_KEYS = (
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SUM_KEY,
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY,
 )
+TOKEN_METRIC_WEIGHT_KEY = "_metric_token_weight"
+TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS: dict[str, float] = {
+    "actor/logprob_finite_fraction": 1.0,
+}
+
+# Linear per-token mean metrics aggregated by valid-token weights across microbatches
+# and DP ranks. The four logprob_* mean diagnostics match exact finite-token means
+# whenever actor/logprob_finite_fraction == 1.0, while non-linear diagnostics
+# (actor/logprob_delta_{std,min,max}, actor/importance_sampling_weight_max) stay unweighted.
+TOKEN_WEIGHTED_METRIC_KEYS = frozenset(
+    {
+        "actor/ratio",
+        "actor/ratio_abs",
+        "actor/clipped_ratio",
+        "actor/dual_cliped_ratio",
+        "actor/approx_kl",
+        "actor/clip_fraction",
+        "actor/dual_clip_fraction",
+        "actor/proximal_ratio",
+        "actor/clipped_proximal_ratio",
+        "actor/proximal_approx_kl",
+        "actor/behav_clip_fraction",
+        "actor/behav_approx_kl",
+        "actor/importance_sampling_weight",
+        "actor/importance_sampling_clip_fraction",
+        "actor/recomputed_logprob_abs_diff",
+        "actor/rollout_train_kl",
+        "actor/logprob_delta_mean",
+        "actor/logprob_delta_abs",
+        "actor/logprob_new_mean",
+        "actor/logprob_old_mean",
+        "actor/logprob_finite_fraction",
+        "actor/opd_reward",
+        "actor/opd_reverse_kl",
+        "actor/sc_correction",
+        "actor/sc_sampler_head_mass",
+        "actor/sc_train_head_mass",
+        "critic/value_clip_ratio",
+    }
+)
+
+
+def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
+    """Aggregate per-group agent metric dicts in one pass.
+
+    Keys prefixed with `__sum__/`, `__max__/` or `__min__/` merge directly
+    across the dicts; `__mean__/` values are (numerator, denominator) pairs
+    whose sums are divided; keys without one of these prefixes are dropped.
+    An empty list aggregates to an empty dict.
+
+    Args:
+        metrics_list: Metric dicts to aggregate.
+
+    Returns:
+        Aggregated dict keyed by each metric's prefix-stripped name.
+    """
+    if len(metrics_list) == 0:
+        return {}
+
+    all_keys: set[str] = set()
+    for metric_dict in metrics_list:
+        all_keys.update(metric_dict.keys())
+
+    aggregated = {}
+    stat_methods = {
+        METRIC_SUM_PREFIX: sum,
+        "__max__/": max,
+        "__min__/": min,
+        "__mean__/": lambda x: sum(i[0] for i in x) / sum(i[1] for i in x),
+    }
+    for key in all_keys:
+        for stat_key in stat_methods:
+            if key.startswith(stat_key):
+                real_key = key[len(stat_key) :]
+                break
+        else:
+            stat_key, real_key = None, None
+        if stat_key is not None:
+            values = [metric_dict[key] for metric_dict in metrics_list]
+            aggregated[real_key] = stat_methods[stat_key](values)
+
+    return aggregated
 
 
 INTERACT_DELAY_METRIC_KEYS = {"interact_delay"}
@@ -229,6 +551,57 @@ def compute_split_num(num, split_num):
     return math.lcm(num, split_num) // split_num
 
 
+def compute_group_success_metrics(
+    rewards: torch.Tensor,
+    *,
+    group_size: int,
+    loss_mask: torch.Tensor | None = None,
+    success_threshold: float = 0.5,
+    rewards_lower_bound: float | None = None,
+    rewards_upper_bound: float | None = None,
+) -> dict[str, float]:
+    """Summarize per-group binary outcomes before GRPO reward filtering."""
+    if rewards.ndim < 2:
+        raise ValueError(
+            f"rewards must have at least two dimensions, got {rewards.shape}"
+        )
+    batch_size = rewards.shape[1]
+    if batch_size % group_size != 0:
+        raise ValueError(
+            f"reward batch size {batch_size} is not divisible by group_size {group_size}"
+        )
+
+    masked_rewards = rewards
+    if loss_mask is not None:
+        mask = torch.broadcast_to(
+            loss_mask.to(device=rewards.device, dtype=torch.bool), rewards.shape
+        )
+        masked_rewards = torch.where(mask, rewards, torch.zeros_like(rewards))
+
+    trajectory_rewards = masked_rewards.transpose(0, 1).reshape(batch_size, -1).sum(-1)
+    grouped_rewards = trajectory_rewards.reshape(-1, group_size)
+    successes_per_group = (grouped_rewards >= success_threshold).sum(dim=-1)
+    histogram = torch.bincount(successes_per_group, minlength=group_size + 1).float()
+    histogram /= max(successes_per_group.numel(), 1)
+
+    metrics = {
+        f"group_success_{success_count}_of_{group_size}_fraction": histogram[
+            success_count
+        ].item()
+        for success_count in range(group_size + 1)
+    }
+    metrics["group_mixed_fraction"] = (
+        1.0 - histogram[0] - histogram[group_size]
+    ).item()
+    if rewards_lower_bound is not None and rewards_upper_bound is not None:
+        mean_reward_per_group = grouped_rewards.mean(dim=-1)
+        keep_mask = (mean_reward_per_group >= rewards_lower_bound) & (
+            mean_reward_per_group <= rewards_upper_bound
+        )
+        metrics["group_filter_keep_fraction"] = keep_mask.float().mean().item()
+    return metrics
+
+
 def compute_critic_explained_variance_stats(
     returns: torch.Tensor,
     values: torch.Tensor,
@@ -290,33 +663,102 @@ def compute_critic_explained_variance_from_stats(
     return 1 - errors_centered_sq_sum / returns_centered_sq_sum
 
 
+def _sum_metric_values(value: object) -> torch.Tensor:
+    if isinstance(value, list):
+        items = [item for item in value if item is not None]
+        if not items:
+            return torch.tensor(0.0)
+        device = next(
+            (item.device for item in items if isinstance(item, torch.Tensor)),
+            torch.device("cpu"),
+        )
+        tensors = [
+            item.detach().to(device=device, dtype=torch.float32)
+            if isinstance(item, torch.Tensor)
+            else torch.as_tensor(item, device=device, dtype=torch.float32)
+            for item in items
+        ]
+        return torch.stack(tensors).sum()
+    if isinstance(value, torch.Tensor):
+        return value.detach().float()
+    if value is None:
+        return torch.tensor(0.0)
+    return torch.as_tensor(value, dtype=torch.float32)
+
+
 def pop_critic_explained_variance_stats(
     metrics: dict[str, object],
 ) -> dict[str, torch.Tensor]:
     """Pop hidden critic explained-variance stats and sum list values."""
-
-    def sum_metric_values(value: object) -> torch.Tensor:
-        if isinstance(value, list):
-            if not value:
-                return torch.tensor(0.0)
-            tensors = [
-                item.detach()
-                if isinstance(item, torch.Tensor)
-                else torch.as_tensor(item)
-                for item in value
-            ]
-            return torch.stack([tensor.float() for tensor in tensors]).sum()
-        if isinstance(value, torch.Tensor):
-            return value.detach().float()
-        return torch.as_tensor(value, dtype=torch.float32)
-
     stats = {}
     for key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
         if key in metrics:
-            stats[key] = sum_metric_values(metrics.pop(key))
+            stats[key] = _sum_metric_values(metrics.pop(key))
     if stats:
         metrics.pop(CRITIC_EXPLAINED_VARIANCE_KEY, None)
     return stats
+
+
+def attach_token_weighted_metrics(
+    metrics_data: dict[str, Any], mask: torch.Tensor
+) -> None:
+    """Convert microbatch token-mean metrics to token-weighted sums in-place."""
+    matched_keys = [
+        key for key in TOKEN_WEIGHTED_METRIC_KEYS if metrics_data.get(key) is not None
+    ]
+    if not matched_keys:
+        return
+    token_weight = mask.bool().sum().to(device=mask.device, dtype=torch.float32)
+    for key in matched_keys:
+        val = metrics_data[key]
+        tensor_val = (
+            val.detach().to(device=token_weight.device, dtype=torch.float32)
+            if isinstance(val, torch.Tensor)
+            else torch.as_tensor(val, device=token_weight.device, dtype=torch.float32)
+        )
+        metrics_data[key] = torch.where(
+            token_weight > 0.0,
+            tensor_val * token_weight,
+            token_weight.new_zeros(()),
+        )
+    metrics_data[TOKEN_METRIC_WEIGHT_KEY] = token_weight
+
+
+def pop_token_weighted_metrics(
+    metrics: dict[str, object],
+) -> dict[str, torch.Tensor]:
+    """Pop token-weighted metric sums and weight totals from microbatch lists."""
+    if TOKEN_METRIC_WEIGHT_KEY not in metrics:
+        return {}
+    stats = {
+        TOKEN_METRIC_WEIGHT_KEY: _sum_metric_values(
+            metrics.pop(TOKEN_METRIC_WEIGHT_KEY)
+        )
+    }
+    for key in list(metrics.keys()):
+        if key in TOKEN_WEIGHTED_METRIC_KEYS:
+            stats[key] = _sum_metric_values(metrics.pop(key))
+    return stats
+
+
+def finalize_token_weighted_metrics(
+    stats: dict[str, float | torch.Tensor],
+) -> dict[str, float]:
+    """Divide summed token-weighted metrics by the global valid token count."""
+    weight_val = stats.get(TOKEN_METRIC_WEIGHT_KEY, 0.0)
+    total_weight = (
+        float(weight_val.item())
+        if isinstance(weight_val, torch.Tensor)
+        else float(weight_val)
+    )
+    result: dict[str, float] = {}
+    for key, val in stats.items():
+        if key == TOKEN_METRIC_WEIGHT_KEY:
+            continue
+        num = float(val.item()) if isinstance(val, torch.Tensor) else float(val)
+        empty_default = TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS.get(key, 0.0)
+        result[key] = num / total_weight if total_weight > 0.0 else empty_default
+    return result
 
 
 def _normalize_metric_shard(shard: object) -> torch.Tensor:
@@ -419,11 +861,14 @@ def compute_evaluate_metrics(eval_metrics_list):
     return aggregated_eval_metrics
 
 
-def compute_rollout_metrics(data_buffer: dict) -> dict:
-    rollout_metrics = {}
+def compute_rollout_metric_stats(
+    data_buffer: dict,
+) -> dict[str, tuple[float, float, float, float]]:
+    """Compute distributed ``(sum, count, min, max)`` rollout stats once per buffer."""
+    stats: dict[str, tuple[float, float, float, float]] = {}
     loss_mask = data_buffer.get("loss_mask", None)
 
-    def reduce_metrics(values: torch.Tensor) -> tuple[float, float, float]:
+    def reduce_stats(values: torch.Tensor) -> tuple[float, float, float, float]:
         from rlinf.scheduler.worker.worker import Worker
 
         device = Worker.torch_platform.current_device()
@@ -453,11 +898,10 @@ def compute_rollout_metrics(data_buffer: dict) -> dict:
         )
         torch.distributed.all_reduce(reduce_min_max, op=torch.distributed.ReduceOp.MAX)
         reduced_sum, reduced_count = reduce_sum_count.tolist()
-        reduced_min, reduced_max = reduce_min_max.tolist()
-
+        reduced_neg_min, reduced_max = reduce_min_max.tolist()
         if reduced_count <= 0:
-            return float("nan"), float("nan"), float("nan")
-        return reduced_sum / reduced_count, -reduced_min, reduced_max
+            return 0.0, 0.0, float("inf"), float("-inf")
+        return reduced_sum, reduced_count, -reduced_neg_min, reduced_max
 
     def valid_values(values: torch.Tensor) -> torch.Tensor:
         if loss_mask is None:
@@ -469,41 +913,83 @@ def compute_rollout_metrics(data_buffer: dict) -> dict:
             mask = torch.broadcast_to(mask, values.shape)
         return values[mask]
 
-    if "rewards" in data_buffer:
-        rewards = data_buffer["rewards"]
-        rewards = valid_values(rewards)
-        mean_rewards, _, _ = reduce_metrics(rewards)
+    if loss_mask is not None:
+        # Every metric below is taken over the mask, and filter_rewards can mask
+        # out whole groups, so they can read as clean simply because little
+        # survived. Report the share of the batch that did.
+        stats["loss_mask_fraction"] = reduce_stats(loss_mask.float().reshape(-1))
 
-        rewards_metrics = {
-            "rewards": mean_rewards,
-        }
-        rollout_metrics.update(rewards_metrics)
+    if "rewards" in data_buffer:
+        stats["rewards"] = reduce_stats(valid_values(data_buffer["rewards"]))
 
     if "advantages" in data_buffer:
-        advantages = data_buffer["advantages"]
-        advantages = valid_values(advantages)
-        mean_adv, min_adv, max_adv = reduce_metrics(advantages)
-
-        advantages_metrics = {
-            "advantages_mean": mean_adv,
-            "advantages_max": max_adv,
-            "advantages_min": min_adv,
-        }
-        rollout_metrics.update(advantages_metrics)
+        stats["advantages"] = reduce_stats(valid_values(data_buffer["advantages"]))
 
     if data_buffer.get("returns", None) is not None:
-        returns = data_buffer["returns"]
-        returns = valid_values(returns)
-        mean_ret, min_ret, max_ret = reduce_metrics(returns)
+        stats["returns"] = reduce_stats(valid_values(data_buffer["returns"]))
 
-        returns_metrics = {
-            "returns_mean": mean_ret,
-            "returns_max": max_ret,
-            "returns_min": min_ret,
-        }
-        rollout_metrics.update(returns_metrics)
+    return stats
+
+
+def merge_rollout_metric_stats(
+    stats_list: list[dict[str, tuple[float, float, float, float]]],
+) -> dict[str, tuple[float, float, float, float]]:
+    """Combine per-env rollout stats into pooled stats without another reduction."""
+    merged: dict[str, tuple[float, float, float, float]] = {}
+    for stats in stats_list:
+        for key, (total_sum, count, min_val, max_val) in stats.items():
+            if key not in merged:
+                merged[key] = (total_sum, count, min_val, max_val)
+            else:
+                prev_sum, prev_count, prev_min, prev_max = merged[key]
+                merged[key] = (
+                    prev_sum + total_sum,
+                    prev_count + count,
+                    min(prev_min, min_val),
+                    max(prev_max, max_val),
+                )
+    return merged
+
+
+def format_rollout_metrics(
+    stats: dict[str, tuple[float, float, float, float]],
+) -> dict[str, float]:
+    """Turn reduced rollout stats into the scalar metrics dict."""
+    rollout_metrics: dict[str, float] = {}
+
+    def mean_min_max(
+        entry: tuple[float, float, float, float],
+    ) -> tuple[float, float, float]:
+        total_sum, count, min_val, max_val = entry
+        if count <= 0:
+            return float("nan"), float("nan"), float("nan")
+        return total_sum / count, min_val, max_val
+
+    if "loss_mask_fraction" in stats:
+        mean_coverage, _, _ = mean_min_max(stats["loss_mask_fraction"])
+        rollout_metrics["loss_mask_fraction"] = mean_coverage
+
+    if "rewards" in stats:
+        mean_rewards, _, _ = mean_min_max(stats["rewards"])
+        rollout_metrics["rewards"] = mean_rewards
+
+    if "advantages" in stats:
+        mean_adv, min_adv, max_adv = mean_min_max(stats["advantages"])
+        rollout_metrics["advantages_mean"] = mean_adv
+        rollout_metrics["advantages_max"] = max_adv
+        rollout_metrics["advantages_min"] = min_adv
+
+    if "returns" in stats:
+        mean_ret, min_ret, max_ret = mean_min_max(stats["returns"])
+        rollout_metrics["returns_mean"] = mean_ret
+        rollout_metrics["returns_max"] = max_ret
+        rollout_metrics["returns_min"] = min_ret
 
     return rollout_metrics
+
+
+def compute_rollout_metrics(data_buffer: dict) -> dict:
+    return format_rollout_metrics(compute_rollout_metric_stats(data_buffer))
 
 
 def append_to_dict(data, new_data):

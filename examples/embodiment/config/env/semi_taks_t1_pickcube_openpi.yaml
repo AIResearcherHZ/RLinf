@@ -4,8 +4,8 @@ obs_mode: rgb
 obs_format: openpi
 wrap_obs_mode: openpi
 image_key: images
-camera: left_eye_camera
-extra_camera: right_wrist_camera
+camera: left_eye
+extra_camera: wrist
 state_key: states
 task_prompt: Put the cube into the blue box.
 render: false

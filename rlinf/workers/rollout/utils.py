@@ -22,6 +22,10 @@ from dataclasses import dataclass
 
 from omegaconf import DictConfig
 
+from rlinf.config import (
+    AGENTIC_SESSION_TASK_TYPES,
+    EMBODIED_SESSION_TASK_TYPES,
+)
 from rlinf.data.schema.reasoning_requests import SeqGroupInfo
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.placement import (
@@ -143,23 +147,11 @@ class CollocateRankMapper(RankMapper):
         rollout_tp_size: int,
         rollout_world_size: int,
     ) -> dict[int, tuple[int, int]]:
-        """
-        Get the global mapping from actor 1D rank to rollout 2D rank as dict.
-        """
-        # rank -> (dp, tp)
-        if actor_tp_size == 1:
-            return {
-                rank: (rank // rollout_tp_size, rank % rollout_tp_size)
-                for rank in range(actor_world_size)
-            }
-        rank_map = {}
-        for actor_rank in range(actor_world_size):
-            rank_map[actor_rank] = cls._get_actor_rank_to_rollout_rank(
-                actor_rank,
-                actor_tp_size,
-                rollout_tp_size,
-            )
-        return rank_map
+        """Map actor 1D rank to rollout transmission 2D rank."""
+        return {
+            actor_rank: (actor_rank // rollout_tp_size, actor_rank % rollout_tp_size)
+            for actor_rank in range(actor_world_size)
+        }
 
     @classmethod
     def get_rollout_rank_to_actor_rank_map(
@@ -170,9 +162,7 @@ class CollocateRankMapper(RankMapper):
         rollout_tp_size: int,
         rollout_world_size: int,
     ):
-        """
-        Get the global mapping from rollout 2D rank to actor 1D rank as dict.
-        """
+        """Inverse of get_actor_rank_to_rollout_rank_map."""
         rank_map = cls.get_actor_rank_to_rollout_rank_map(
             actor_tp_size,
             actor_pp_size,
@@ -182,105 +172,97 @@ class CollocateRankMapper(RankMapper):
         )
         return {v: k for k, v in rank_map.items()}
 
-    @staticmethod
-    def _get_actor_rank_to_rollout_rank(
-        actor_rank: int,
-        actor_tp_size: int,
-        rollout_tp_size: int,
-    ):
-        """
-        Get the mapping from actor 1D rank to rollout 2D rank.
-        """
-        num_rollout_dp_ranks_per_actor_tp_group = actor_tp_size // rollout_tp_size
-
-        actor_tp_rank = actor_rank % actor_tp_size
-
-        actor_tp_group_id = actor_rank // actor_tp_size
-        rollout_start_dp_rank = (
-            actor_tp_group_id * num_rollout_dp_ranks_per_actor_tp_group
-        )
-
-        weight_dst_dp_rank_in_rollout = (
-            rollout_start_dp_rank
-            + actor_tp_rank % num_rollout_dp_ranks_per_actor_tp_group
-        )
-
-        weight_dst_tp_rank_in_rollout = (
-            actor_tp_rank // num_rollout_dp_ranks_per_actor_tp_group
-        )
-
-        return (weight_dst_dp_rank_in_rollout, weight_dst_tp_rank_in_rollout)
-
 
 class DisaggRankMapper(RankMapper):
     """
     A mapper for disaggregated ranks.
-    This is used to map the disaggregated ranks to the actor ranks.
+    Used when actor and rollout components use different sets of GPUs.
 
-    Assume that actor_tp_size = n * rollout_tp_size
+    Unlike colocated mode, there is no constraint on actor_tp vs rollout_tp:
+    each actor rank all-gathers across its TP group (producing the full
+    weight) and slices for the target rollout tp rank.
     """
 
     @classmethod
     def get_actor_rank_to_rollout_rank_map(
         cls,
-        actor_tp_size: int,
-        actor_pp_size: int,
-        actor_world_size: int,
-        rollout_tp_size: int,
-        rollout_world_size: int,
+        actor_tp_size: int = 1,
+        actor_pp_size: int = 1,
+        actor_world_size: int = 1,
+        rollout_tp_size: int = 1,
+        rollout_world_size: int = 1,
+        rollout_sp_degree: int = 1,
+        rollout_dp_size: int = 1,
     ) -> dict[int, list[tuple[int, int]]]:
+        """Map actor 1D rank to a list of rollout transmission 2D ranks
+        ``(engine_id, rank_in_engine)``. Each receiver has exactly one sender.
+        Each instance has ``rollout_dp_size * rollout_tp_size * rollout_sp_degree``
+        model ranks. DP counts full replicas, not SRT attention-DP groups.
         """
-        Only ranks in dp=0 actor dp group will send weights to rollout LLM.
-        """
-        actor_model_parallel_size = actor_tp_size
-        assert rollout_world_size >= actor_model_parallel_size, (
-            f"rollout_world_size ({rollout_world_size}) should more than actor_model_parallel_size ({actor_model_parallel_size})"
-        )
-
-        assert rollout_world_size % actor_model_parallel_size == 0, (
-            f"rollout_world_size ({rollout_world_size}) should be a multiple of actor_model_parallel_size ({actor_model_parallel_size})"
-        )
-
-        actor_dp = actor_world_size // actor_tp_size
-        stride = actor_model_parallel_size // rollout_tp_size
-
+        ranks_per_instance = rollout_dp_size * rollout_tp_size * rollout_sp_degree
+        if (
+            rollout_tp_size < 1
+            or rollout_sp_degree < 1
+            or rollout_dp_size < 1
+            or rollout_world_size % ranks_per_instance
+        ):
+            raise ValueError(
+                f"Expected positive rollout_tp_size={rollout_tp_size} and "
+                f"rollout_sp_degree={rollout_sp_degree}, rollout_dp_size={rollout_dp_size}, with "
+                f"rollout_world_size={rollout_world_size} divisible by "
+                f"DP*TP*SP={ranks_per_instance}"
+            )
         rank_map = {}
         for actor_rank in range(actor_world_size):
-            if actor_rank > rollout_world_size:
-                rank_map[actor_rank] = []
-                continue
-            gen_dp, gen_tp = cls._get_actor_rank_to_rollout_rank(
-                actor_rank,
-                actor_tp_size,
-                rollout_tp_size,
-            )
+            targets = []
             if actor_world_size <= rollout_world_size:
-                rank_map[actor_rank] = [
-                    (gen_dp + i * stride * actor_dp, gen_tp)
-                    for i in range(rollout_world_size // actor_world_size)
-                ]
+                # Distribute rollout ranks among actor ranks.
+                # When not evenly divisible, the first (remainder) actor ranks get one extra.
+                base_targets = rollout_world_size // actor_world_size
+                remainder = rollout_world_size % actor_world_size
+                if actor_rank < remainder:
+                    num_targets = base_targets + 1
+                    start = actor_rank * (base_targets + 1)
+                else:
+                    num_targets = base_targets
+                    start = (
+                        remainder * (base_targets + 1)
+                        + (actor_rank - remainder) * base_targets
+                    )
+                for i in range(num_targets):
+                    rollout_rank = start + i
+                    engine_id = rollout_rank // ranks_per_instance
+                    rank_in_engine = rollout_rank % ranks_per_instance
+                    targets.append((engine_id, rank_in_engine))
             elif actor_rank < rollout_world_size:
-                rank_map[actor_rank] = [(gen_dp, gen_tp)]
-            else:
-                rank_map[actor_rank] = []
-
+                # Each actor rank sends to one rollout rank.
+                engine_id = actor_rank // ranks_per_instance
+                rank_in_engine = actor_rank % ranks_per_instance
+                targets.append((engine_id, rank_in_engine))
+            # else: actor has more ranks than rollout, no target.
+            rank_map[actor_rank] = targets
         return rank_map
 
     @classmethod
     def get_rollout_rank_to_actor_rank_map(
         cls,
-        actor_tp_size: int,
-        actor_pp_size: int,
-        actor_world_size: int,
-        rollout_tp_size: int,
-        rollout_world_size: int,
+        actor_tp_size: int = 1,
+        actor_pp_size: int = 1,
+        actor_world_size: int = 1,
+        rollout_tp_size: int = 1,
+        rollout_world_size: int = 1,
+        rollout_sp_degree: int = 1,
+        rollout_dp_size: int = 1,
     ) -> dict[tuple[int, int], int]:
+        """Inverse of get_actor_rank_to_rollout_rank_map."""
         rank_map = cls.get_actor_rank_to_rollout_rank_map(
             actor_tp_size,
             actor_pp_size,
             actor_world_size,
             rollout_tp_size,
             rollout_world_size,
+            rollout_sp_degree=rollout_sp_degree,
+            rollout_dp_size=rollout_dp_size,
         )
         result_map = {}
         for actor_rank, rollout_2d_ranks in rank_map.items():
@@ -288,71 +270,201 @@ class DisaggRankMapper(RankMapper):
                 result_map[rollout_2d_rank] = actor_rank
         return result_map
 
-    @staticmethod
-    def _get_actor_rank_to_rollout_rank(
-        actor_rank: int,
-        actor_tp_size: int,
-        rollout_tp_size: int,
-    ) -> tuple[int, int]:
-        assert actor_tp_size % rollout_tp_size == 0, (
-            "actor_tp_size must be a multiple of rollout_tp_size"
-        )
 
-        num_rollout_dp_ranks_per_actor_tp_group = actor_tp_size // rollout_tp_size
-        actor_tp_rank = actor_rank % actor_tp_size
-        actor_tp_group_id = actor_rank // actor_tp_size
-        rollout_start_dp_rank = (
-            actor_tp_group_id * num_rollout_dp_ranks_per_actor_tp_group
-        )
-        weight_dst_dp_rank_in_rollout = (
-            rollout_start_dp_rank
-            + actor_tp_rank % num_rollout_dp_ranks_per_actor_tp_group
-        )
-        weight_dst_tp_rank_in_rollout = (
-            actor_tp_rank // num_rollout_dp_ranks_per_actor_tp_group
-        )
+def instance_ids_to_entry_process_ranks(dst, placement):
+    """Convert RankMapper output into worker send addresses.
 
-        return (weight_dst_dp_rank_in_rollout, weight_dst_tp_rank_in_rollout)
+    The scheduler child workers of model instance i register under
+    ``[i * nnodes, tp_rank]``: their parent is the instance's entry process
+    (node_rank == 0), the only process that issues ``init_rlinf_worker``. A
+    raw instance id therefore matches the address-path first segment only
+    while every instance sits on one node (entry rank == instance id);
+    once an instance spans nodes the two diverge.
+
+    Args:
+        dst: RankMapper output for one actor rank - a ``(engine_id,
+            rank_in_engine)`` tuple (collocated) or a list of such tuples
+            (disaggregated).
+        placement: The component placement providing
+            ``rollout_model_instance_entry_process_rank``.
+
+    Returns:
+        The same structure with the first segment replaced by the model
+        instance's entry process rank. RankMapper's own semantics are
+        unchanged: its inverse map is used on the scheduler side as
+        ``rollout_key = (model_instance_id, tp_rank)``, so the instance id
+        and the address-path first segment must stay two concepts converted
+        exactly here.
+    """
+    if isinstance(dst, tuple):
+        engine_id, rank_in_engine = dst
+        return (
+            placement.rollout_model_instance_entry_process_rank(engine_id),
+            rank_in_engine,
+        )
+    return [
+        (
+            placement.rollout_model_instance_entry_process_rank(engine_id),
+            rank_in_engine,
+        )
+        for engine_id, rank_in_engine in dst
+    ]
 
 
 SUPPORTED_LLM_ROLLOUT_BACKENDS = ["vllm", "sglang"]
+LLM_ROLLOUT_TASK_TYPES = (*AGENTIC_SESSION_TASK_TYPES, "reasoning_eval")
+EMBODIED_ROLLOUT_TASK_TYPES = EMBODIED_SESSION_TASK_TYPES
 
 
-def get_rollout_backend_worker(cfg: DictConfig) -> Worker:
-    rollout_backend = cfg.rollout.get("rollout_backend", None)
-    if rollout_backend is None:
-        raise ValueError(
-            f"rollout_backend must be specified in the config. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
-        )
-    if rollout_backend not in SUPPORTED_LLM_ROLLOUT_BACKENDS:
-        raise ValueError(
-            f"rollout_backend {rollout_backend} is not supported. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
-        )
+def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
+    """Select the rollout worker class for the configured task and backend.
 
-    if rollout_backend == "vllm":
-        from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
+    All returned rollout workers accept ``(cfg, component_placement)`` (RTC
+    evaluation also requires ``RTCEnvWorker``).
 
-        return VLLMWorker
-    elif rollout_backend == "sglang":
-        serving_mode = cfg.rollout.sglang.get("serving_mode", None)
-        if serving_mode == "embodied":
-            from rlinf.workers.rollout.sglang.sglang_embodied_worker import (
-                SGLangEmbodiedWorker,
+    Raises:
+        ValueError: The task type, rollout backend, serving mode, or execution
+            mode is unsupported.
+    """
+    runner_cfg = cfg.get("runner") or {}
+    rollout_cfg = cfg.get("rollout") or {}
+    task_type = runner_cfg.get("task_type")
+
+    if task_type in LLM_ROLLOUT_TASK_TYPES:
+        rollout_backend = rollout_cfg.get("rollout_backend", None)
+        if rollout_backend is None:
+            raise ValueError(
+                f"rollout_backend must be specified in the config. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
             )
+        if rollout_backend not in SUPPORTED_LLM_ROLLOUT_BACKENDS:
+            raise ValueError(
+                f"rollout_backend {rollout_backend} is not supported. Support {', '.join(SUPPORTED_LLM_ROLLOUT_BACKENDS)}."
+            )
+        if rollout_backend == "vllm":
+            from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
-            return SGLangEmbodiedWorker
-        elif serving_mode == "worker_http":
+            return VLLMWorker
+        sglang_cfg = rollout_cfg.get("sglang") or {}
+        serving_mode = sglang_cfg.get("serving_mode", None)
+        if serving_mode == "worker_http":
             from rlinf.workers.rollout.sglang.sglang_agent_worker import (
                 SGLangAgentWorkerWithHTTPServer,
             )
 
             return SGLangAgentWorkerWithHTTPServer
-        elif serving_mode is None:
+        if serving_mode is None:
             from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
             return SGLangWorker
-        else:
-            raise ValueError(f"Unsupported sglang serving_mode: {serving_mode}.")
+        raise ValueError(
+            f"Unsupported sglang serving_mode {serving_mode!r} for "
+            f"task_type={task_type!r}; expected None or 'worker_http'."
+        )
+
+    if task_type in EMBODIED_ROLLOUT_TASK_TYPES:
+        only_eval = bool(
+            runner_cfg.get("only_eval", False) or task_type == "embodied_eval"
+        )
+        rollout_backend = rollout_cfg.get("rollout_backend", "huggingface")
+
+        if (runner_cfg.get("rtc") or {}).get("enabled", False):
+            if not only_eval or rollout_backend != "huggingface":
+                raise ValueError(
+                    "RTC requires huggingface embodied evaluation, got "
+                    f"backend={rollout_backend!r}, only_eval={only_eval}"
+                )
+            from rlinf.workers.rollout.hf.rtc_huggingface_worker import (
+                RTCMultiStepRolloutWorker,
+            )
+
+            return RTCMultiStepRolloutWorker
+
+        if rollout_backend == "huggingface":
+            loss_type = (cfg.get("algorithm") or {}).get("loss_type", None)
+            if loss_type == "supermimic":
+                from rlinf.workers.rollout.hf.supermimic_rollout_worker import (
+                    SuperMimicRolloutWorker,
+                )
+
+                return SuperMimicRolloutWorker
+            if (
+                not only_eval
+                and loss_type == "embodied_art"
+                and cfg.actor.model.model_type == "openpi"
+            ):
+                from rlinf.workers.rollout.hf.art_huggingface_worker import (
+                    ARTMultiStepRolloutWorker,
+                )
+
+                return ARTMultiStepRolloutWorker
+            from rlinf.workers.rollout.hf.huggingface_worker import (
+                MultiStepRolloutWorker,
+            )
+
+            return MultiStepRolloutWorker
+        if rollout_backend == "phyai":
+            serving_mode = (rollout_cfg.get("phyai") or {}).get(
+                "serving_mode", "engine"
+            )
+            if serving_mode == "engine":
+                from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
+
+                return PhyAIRolloutWorker
+            if serving_mode == "gateway":
+                if not only_eval:
+                    raise ValueError("PhyAI Gateway rollout supports evaluation only")
+                from rlinf.workers.rollout.phyai.phyai_embodied_worker import (
+                    PhyAIGatewayRolloutWorker,
+                )
+
+                return PhyAIGatewayRolloutWorker
+            raise ValueError(
+                f"Unsupported phyai serving_mode {serving_mode!r}; expected 'engine' or 'gateway'."
+            )
+        if rollout_backend == "sglang":
+            sglang_cfg = rollout_cfg.get("sglang") or {}
+            serving_mode = sglang_cfg.get("serving_mode")
+            if serving_mode not in (None, "embodied"):
+                raise ValueError(
+                    "Expected sglang.serving_mode='embodied' or unset for embodied "
+                    f"rollout, got {serving_mode!r}"
+                )
+            from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+            return SGLangWorker
+        if rollout_backend == "apxinf":
+            if not only_eval:
+                raise ValueError("Embodied backend 'apxinf' requires evaluation mode")
+            from rlinf.workers.rollout.apxinf import ApxInfRolloutWorker
+
+            return ApxInfRolloutWorker
+        raise ValueError(
+            f"Unsupported embodied rollout backend {rollout_backend!r}; expected huggingface, "
+            "phyai, sglang, or apxinf (evaluation only)"
+        )
+
+    raise ValueError(
+        f"Unsupported runner.task_type {task_type!r} for rollout worker; "
+        f"expected one of {LLM_ROLLOUT_TASK_TYPES + EMBODIED_ROLLOUT_TASK_TYPES}"
+    )
+
+
+def launch_session_server(cfg: DictConfig, cluster, rollout_placement):
+    """Launch the unified session server group and optional router when required."""
+    if cfg.rollout.get("rollout_backend") != "sglang":
+        return None, None
+    from omegaconf import OmegaConf
+
+    from rlinf.config import resolve_session_task_type
+
+    task_type = resolve_session_task_type(cfg, allow_unknown=True)
+    if task_type != "embodied" and not OmegaConf.select(
+        cfg, "session_server.enable", default=False
+    ):
+        return None, None
+    from rlinf.workers.rollout.sglang.launcher import launch_sglang_session_server
+
+    return launch_sglang_session_server(cfg, cluster, rollout_placement)
 
 
 class RunningStatusManager:

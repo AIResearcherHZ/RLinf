@@ -16,17 +16,32 @@ hydra:
 cluster:
   num_nodes: 1
   component_placement:
-    actor,env,rollout: 0
+    actor,rollout: 0
+    env:
+      node_group: franka
+      placement: 0
+
+  node_groups:
+    - label: franka
+      node_ranks: 0
+      hardware:
+        type: Franka
+        configs:
+          - node_rank: 0
+            disable_validate: true
+            robot_ip: 0.0.0.0
+            camera_serials: ["0123456789"]
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/realworld_dummy_sac_cnn
     project_name: rlinf
     experiment_name: "ci-test"
-    logger_backends: ["tensorboard"] # wandb, swanlab
+    logger_backends: null # tensorboard, wandb, swanlab
 
-  max_epochs: 2
+  max_epochs: 1
   max_steps: -1
 
   only_eval: False
@@ -34,7 +49,7 @@ runner:
   save_interval: -1
 
 algorithm:
-  update_epoch: 32
+  update_epoch: 1
   group_size: 1
   agg_q: min
 
@@ -69,13 +84,12 @@ env:
 
   train:
     rollout_epoch: 1
+    max_episode_steps: 1
+    max_steps_per_rollout_epoch: 1
     total_num_envs: 1
     override_cfg:
       is_dummy: True
       target_ee_pose: [0, 0, 0, 0, 0, 0]
-      # Dummy placeholders for robot and camera
-      robot_ip: 0.0.0.0
-      camera_serials: ["0123456789", ]
     auto_reset: True
     ignore_terminations: True
     use_fixed_reset_state_ids: False
@@ -86,13 +100,10 @@ env:
     override_cfg:
       is_dummy: True
       target_ee_pose: [0, 0, 0, 0, 0, 0]
-      # Dummy placeholders for robot and camera
-      robot_ip: 0.0.0.0
-      camera_serials: ["0123456789", ]
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
 
@@ -109,8 +120,8 @@ actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
 
-  micro_batch_size: 256
-  global_batch_size: 256
+  micro_batch_size: 8
+  global_batch_size: 8
   seed: 1234
   enable_offload: False
 

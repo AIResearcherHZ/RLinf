@@ -20,8 +20,118 @@ try:
     from megatron.core import parallel_state
     from megatron.core.packed_seq_params import PackedSeqParams
 
-except (ImportError, ModuleNotFoundError):
-    raise "Megatron core was not found."
+except (ImportError, ModuleNotFoundError) as e:
+    raise ImportError("Megatron core was not found.") from e
+
+
+def preprocess_ragged_seqs(
+    rows: list[torch.Tensor],
+    padding_seqlen: Optional[int] = None,
+) -> tuple[torch.Tensor, PackedSeqParams]:
+    """Pack real-length rows with the same TP/CP boundaries as dense packing.
+
+    When ``padding_seqlen`` is provided, the packed buffer is zero-padded at
+    the tail to ``padding_seqlen * len(rows) // cp`` tokens so fixed-shape
+    schedules (``variable_seq_lengths=False``) stay compatible with ragged rows.
+    """
+    tp = parallel_state.get_tensor_model_parallel_world_size()
+    cp = parallel_state.get_context_parallel_world_size()
+    rank = parallel_state.get_context_parallel_rank()
+    alignment = tp * cp * 2 if cp > 1 else tp
+    lengths = [((len(row) + alignment - 1) // alignment) * alignment for row in rows]
+    offsets = [0]
+    for length in lengths:
+        offsets.append(offsets[-1] + length)
+    if padding_seqlen is None:
+        total_tokens = offsets[-1]
+    else:
+        total_tokens = padding_seqlen * len(rows)
+        if total_tokens < offsets[-1]:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) is smaller than "
+                f"aligned packed token count ({offsets[-1]})."
+            )
+        if total_tokens % alignment != 0:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) must be divisible "
+                f"by alignment ({alignment})."
+            )
+    packed = rows[0].new_zeros((total_tokens // cp, *rows[0].shape[1:]))
+    for row, start, length in zip(rows, offsets, lengths):
+        if cp == 1:
+            packed[start : start + len(row)] = row
+        else:
+            padded = row.new_zeros((length, *row.shape[1:]))
+            padded[: len(row)] = row
+            half = length // (2 * cp)
+            start //= cp
+            packed[start : start + half] = padded[rank * half : (rank + 1) * half]
+            reverse = length - (rank + 1) * half
+            packed[start + half : start + 2 * half] = padded[reverse : reverse + half]
+    cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device=packed.device)
+    params = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        cu_seqlens_q_padded=cu_seqlens,
+        cu_seqlens_kv_padded=cu_seqlens,
+        max_seqlen_q=max(lengths),
+        max_seqlen_kv=max(lengths),
+    )
+    return packed.unsqueeze(0), params
+
+
+def postprocess_ragged_seqs(
+    output: torch.Tensor, params: PackedSeqParams, lengths: list[int]
+) -> list[torch.Tensor]:
+    """Restore real-length rows, preserving the local autograd graph."""
+    cp = parallel_state.get_context_parallel_world_size()
+    outputs = [output]
+    if cp > 1:
+        outputs = [torch.empty_like(output) for _ in range(cp)]
+        torch.distributed.all_gather(
+            outputs, output.detach(), group=parallel_state.get_context_parallel_group()
+        )
+        outputs[parallel_state.get_context_parallel_rank()] = output
+    offsets = params.cu_seqlens_q_padded.tolist()
+    rows = []
+    for i, length in enumerate(lengths):
+        start, end = offsets[i : i + 2]
+        if cp == 1:
+            row = output[0, start : start + length]
+        else:
+            half = (end - start) // (cp * 2)
+            chunks = [data[0, start // cp : start // cp + 2 * half] for data in outputs]
+            row = torch.cat(
+                [data[:half] for data in chunks]
+                + [data[half:] for data in reversed(chunks)]
+            )[:length]
+        rows.append(row)
+    return rows
+
+
+def collect_mtp_loss(
+    num_microbatches: int, num_layers: int, device: torch.device
+) -> torch.Tensor:
+    """Reduce the step's mean MTP loss to every pipeline stage and clear its tracker."""
+    from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+
+    MTPLossLoggingHelper.reduce_loss_in_tracker()
+    values = MTPLossLoggingHelper.tracker.get("values")
+    loss = torch.zeros((), device=device)
+    if values is not None:
+        loss.copy_(values.sum() / (num_microbatches * num_layers))
+        MTPLossLoggingHelper.clean_loss_in_tracker()
+    if parallel_state.get_pipeline_model_parallel_world_size() > 1:
+        torch.distributed.all_reduce(
+            loss, group=parallel_state.get_pipeline_model_parallel_group()
+        )
+    return loss
+
+
+def align_next_token_scores(scores: torch.Tensor) -> torch.Tensor:
+    """Move each prediction to the token it scores, after unpacking trajectory rows."""
+    return torch.nn.functional.pad(scores[..., :-1], (1, 0))
 
 
 def preprocess_packed_seqs(
@@ -74,9 +184,8 @@ def preprocess_packed_seqs(
             start_idx = cu_seqlens_padded[i] // cp_size
             # split to 2 chunks
             d = input_ids[i, attention_mask[i]]
-            input_ids_rmpad[start_idx : start_idx + half_seqlen] = d[
-                half_seqlen * cp_rank : half_seqlen * (cp_rank + 1)
-            ]
+            first_half = d[half_seqlen * cp_rank : half_seqlen * (cp_rank + 1)]
+            input_ids_rmpad[start_idx : start_idx + first_half.shape[0]] = first_half
 
             remain_start = seqlens_in_batch_padded[i] - half_seqlen * (cp_rank + 1)
             remain_end = seqlens_in_batch_padded[i] - half_seqlen * cp_rank
@@ -100,6 +209,99 @@ def preprocess_packed_seqs(
         return input_ids_rmpad.unsqueeze(0), packed_seq_params
     else:
         return input_ids, packed_seq_params
+
+
+def model_packs_inputs(model: torch.nn.Module) -> bool:
+    """Whether the backend packs and CP-splits complete input sequences."""
+    from megatron.training.training import unwrap_model
+
+    try:
+        from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+    except ImportError:
+        return False
+    return isinstance(unwrap_model(model), Qwen3VLModel)
+
+
+def prepare_full_model_inputs(
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    padding_seqlen: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor, PackedSeqParams]:
+    """Left-align complete sequences before model-owned mRoPE and CP packing.
+
+    Fixed-size trailing padding is a separate dummy sequence, so the model's
+    internal packing produces the same local extent as RLinf's padded labels.
+    """
+    mask = attention_mask.bool()
+    lengths = mask.sum(-1)
+    tp = parallel_state.get_tensor_model_parallel_world_size()
+    cp = parallel_state.get_context_parallel_world_size()
+    alignment = tp * cp * 2 if cp > 1 else tp
+    aligned = (lengths + alignment - 1) // alignment * alignment
+    width = int(aligned.max())
+    # Bridge numbers mRoPE by column, so each sample starts at column zero.
+    order = torch.sort((~mask).to(torch.int8), dim=1, stable=True).indices
+    tokens = input_ids.gather(1, order)
+    tokens = torch.nn.functional.pad(tokens, (0, max(width - tokens.shape[1], 0)))[
+        :, :width
+    ]
+    columns = torch.arange(width, device=mask.device)
+    tokens = tokens.masked_fill(columns >= lengths[:, None], 0)
+    mask = columns < aligned[:, None]
+    if padding_seqlen is not None:
+        total_tokens = padding_seqlen * input_ids.shape[0]
+        aligned_total = int(aligned.sum())
+        extra = total_tokens - aligned_total
+        if extra < 0:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) is smaller than "
+                f"aligned packed token count ({aligned_total})."
+            )
+        if extra % alignment != 0:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) must be divisible "
+                f"by alignment ({alignment})."
+            )
+        if extra > 0:
+            width = max(tokens.shape[1], extra)
+            tokens = torch.nn.functional.pad(tokens, (0, width - tokens.shape[1]))
+            mask = torch.nn.functional.pad(mask, (0, width - mask.shape[1]))
+            tokens = torch.cat((tokens, tokens.new_zeros((1, width))))
+            dummy_mask = torch.arange(width, device=mask.device) < extra
+            mask = torch.cat((mask, dummy_mask.unsqueeze(0)))
+    _, params = preprocess_packed_seqs(tokens, mask, pre_process=False)
+    return tokens, mask, params
+
+
+def prepare_ragged_model_inputs(
+    rows: list[torch.Tensor],
+    model: torch.nn.Module,
+    padding_seqlen: Optional[int] = None,
+) -> tuple[
+    torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], PackedSeqParams
+]:
+    """Prepare ragged batches according to the model's packing ownership.
+
+    Model-owned packing consumes complete rows and computes mRoPE internally;
+    other models consume local packed tokens and matching position IDs.
+    """
+    if model_packs_inputs(model):
+        tokens = torch.nn.utils.rnn.pad_sequence(rows, batch_first=True)
+        lengths = torch.tensor([len(row) for row in rows], device=tokens.device)
+        mask = (
+            torch.arange(tokens.shape[1], device=tokens.device)[None, :]
+            < lengths[:, None]
+        )
+        tokens, mask, params = prepare_full_model_inputs(
+            tokens, mask, padding_seqlen=padding_seqlen
+        )
+        return tokens, mask, None, params
+    tokens, params = preprocess_ragged_seqs(rows, padding_seqlen=padding_seqlen)
+    positions, _ = preprocess_ragged_seqs(
+        [torch.arange(len(row), device=row.device) for row in rows],
+        padding_seqlen=padding_seqlen,
+    )
+    return tokens, None, positions, params
 
 
 def postprocess_packed_seqs(
@@ -269,169 +471,3 @@ def tensor_rm_left_padding(
     for i in range(batch_size):
         output[i, : seq_lens[i]] = x[i, attention_mask[i]]
     return output
-
-
-def get_rope_index(
-    spatial_merge_size: int,
-    image_token_id: int,
-    video_token_id: int,
-    vision_start_token_id: int,
-    input_ids: Optional[torch.LongTensor] = None,
-    image_grid_thw: Optional[torch.LongTensor] = None,
-    video_grid_thw: Optional[torch.LongTensor] = None,
-    attention_mask: Optional[torch.Tensor] = None,
-    packed_seq_params: Optional[PackedSeqParams] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # RLinf patch this function to support the mbridge model
-    # origin code: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/21b02e0cfb2f8ff907e0d8baee0c5205876c6812/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/utils.py#L74
-    # The original Megatron-Bridge implementation does not support using packed_seq_params in this part
-    # forcibly assigns attention_mask, which leads to runtime errors.
-    # Therefore, a patch is applied here.
-    """Different from the original implementation, Qwen3VL use timestamps rather than absolute time position ids."""
-
-    # Since we use timestamps to seperate videos, like <t1> <vision_start> <frame1> <vision_end> <t2> <vision_start> <frame2> <vision_end>, the video_grid_thw should also be split
-    if video_grid_thw is not None:
-        video_grid_thw = torch.repeat_interleave(
-            video_grid_thw, video_grid_thw[:, 0], dim=0
-        )
-        video_grid_thw[:, 0] = 1
-
-    mrope_position_deltas = []
-    if input_ids is not None and (
-        image_grid_thw is not None or video_grid_thw is not None
-    ):
-        total_input_ids = input_ids
-        if attention_mask is None:
-            attention_mask = torch.ones_like(total_input_ids)
-        position_ids = torch.ones(
-            3,
-            input_ids.shape[0],
-            input_ids.shape[1],
-            dtype=input_ids.dtype,
-            device=input_ids.device,
-        )
-        image_index, video_index = 0, 0
-        attention_mask = attention_mask.to(total_input_ids.device)
-        for i, input_ids in enumerate(total_input_ids):
-            input_ids = input_ids[attention_mask[i] == 1]
-            image_nums, video_nums = 0, 0
-            vision_start_indices = torch.argwhere(
-                input_ids == vision_start_token_id
-            ).squeeze(1)
-            vision_tokens = input_ids[vision_start_indices + 1]
-            image_nums = (vision_tokens == image_token_id).sum()
-            video_nums = (vision_tokens == video_token_id).sum()
-            input_tokens = input_ids.tolist()
-            llm_pos_ids_list: list = []
-            st = 0
-            remain_images, remain_videos = image_nums, video_nums
-            for _ in range(image_nums + video_nums):
-                if image_token_id in input_tokens and remain_images > 0:
-                    ed_image = input_tokens.index(image_token_id, st)
-                else:
-                    ed_image = len(input_tokens) + 1
-                if video_token_id in input_tokens and remain_videos > 0:
-                    ed_video = input_tokens.index(video_token_id, st)
-                else:
-                    ed_video = len(input_tokens) + 1
-                if ed_image < ed_video:
-                    t, h, w = (
-                        image_grid_thw[image_index][0],
-                        image_grid_thw[image_index][1],
-                        image_grid_thw[image_index][2],
-                    )
-                    image_index += 1
-                    remain_images -= 1
-                    ed = ed_image
-
-                else:
-                    t, h, w = (
-                        video_grid_thw[video_index][0],
-                        video_grid_thw[video_index][1],
-                        video_grid_thw[video_index][2],
-                    )
-                    video_index += 1
-                    remain_videos -= 1
-                    ed = ed_video
-                llm_grid_t, llm_grid_h, llm_grid_w = (
-                    t.item(),
-                    h.item() // spatial_merge_size,
-                    w.item() // spatial_merge_size,
-                )
-                text_len = ed - st
-
-                st_idx = (
-                    llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
-                )
-                llm_pos_ids_list.append(
-                    torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx
-                )
-
-                # t_index is always 0 because llm_grid_t is always 1 (we use timestamps to encode the temporal information for videos)
-                t_index = (
-                    torch.arange(llm_grid_t)
-                    .view(-1, 1)
-                    .expand(-1, llm_grid_h * llm_grid_w)
-                    .flatten()
-                )
-                h_index = (
-                    torch.arange(llm_grid_h)
-                    .view(1, -1, 1)
-                    .expand(llm_grid_t, -1, llm_grid_w)
-                    .flatten()
-                )
-                w_index = (
-                    torch.arange(llm_grid_w)
-                    .view(1, 1, -1)
-                    .expand(llm_grid_t, llm_grid_h, -1)
-                    .flatten()
-                )
-                llm_pos_ids_list.append(
-                    torch.stack([t_index, h_index, w_index]) + text_len + st_idx
-                )
-                st = ed + llm_grid_t * llm_grid_h * llm_grid_w
-
-            if st < len(input_tokens):
-                st_idx = (
-                    llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
-                )
-                text_len = len(input_tokens) - st
-                llm_pos_ids_list.append(
-                    torch.arange(text_len).view(1, -1).expand(3, -1) + st_idx
-                )
-
-            llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
-            position_ids[..., i, attention_mask[i] == 1] = llm_positions.to(
-                position_ids.device
-            )
-            mrope_position_deltas.append(
-                llm_positions.max() + 1 - len(total_input_ids[i])
-            )
-        mrope_position_deltas = torch.tensor(
-            mrope_position_deltas, device=input_ids.device
-        ).unsqueeze(1)
-        return position_ids, mrope_position_deltas
-    else:
-        if attention_mask is not None:
-            position_ids = attention_mask.long().cumsum(-1) - 1
-            position_ids.masked_fill_(attention_mask == 0, 1)
-            position_ids = (
-                position_ids.unsqueeze(0).expand(3, -1, -1).to(attention_mask.device)
-            )
-            max_position_ids = position_ids.max(0, keepdim=False)[0].max(
-                -1, keepdim=True
-            )[0]
-            mrope_position_deltas = max_position_ids + 1 - attention_mask.shape[-1]
-        else:
-            position_ids = (
-                torch.arange(input_ids.shape[1], device=input_ids.device)
-                .view(1, 1, -1)
-                .expand(3, input_ids.shape[0], -1)
-            )
-            mrope_position_deltas = torch.zeros(
-                [input_ids.shape[0], 1],
-                device=input_ids.device,
-                dtype=input_ids.dtype,
-            )
-
-        return position_ids, mrope_position_deltas

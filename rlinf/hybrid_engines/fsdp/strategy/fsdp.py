@@ -20,18 +20,17 @@ import torch
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
-    MixedPrecision,
     StateDictType,
 )
 from torch.optim import Optimizer
 
-from rlinf.config import torch_dtype_from_precision
 from rlinf.hybrid_engines.fsdp import FSDP, CPUOffload
+from rlinf.hybrid_engines.fsdp.compat import apply_buffer_dtype_compatibility
+from rlinf.hybrid_engines.fsdp.mixed_precision import resolve_mixed_precision
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
     get_backward_prefetch_strategy,
-    get_fsdp_wrap_policy,
     get_grad_norm_for_mixed_precision,
     get_sharding_strategy,
     init_fn,
@@ -143,25 +142,9 @@ class FSDPStrategy(FSDPStrategyBase):
         Returns:
             - FSDP: The wrapped FSDP model.
         """
-        mixed_precision_config = self.cfg.fsdp_config.mixed_precision
-        param_dtype = torch_dtype_from_precision(mixed_precision_config.param_dtype)
-        reduce_dtype = torch_dtype_from_precision(mixed_precision_config.reduce_dtype)
-        buffer_dtype = torch_dtype_from_precision(mixed_precision_config.buffer_dtype)
-        mixed_precision = MixedPrecision(
-            param_dtype=param_dtype,
-            reduce_dtype=reduce_dtype,
-            buffer_dtype=buffer_dtype,
-        )
-
+        mixed_precision, auto_wrap_policy = resolve_mixed_precision(model, self.cfg)
         sharding_strategy = get_sharding_strategy(
             self.cfg.fsdp_config.sharding_strategy
-        )
-
-        auto_wrap_policy = get_fsdp_wrap_policy(
-            module=model,
-            config=self.cfg.fsdp_config,
-            is_lora=self.cfg.model.is_lora,
-            model_type=self.cfg.model.model_type,
         )
 
         backward_prefetch = get_backward_prefetch_strategy(
@@ -185,6 +168,7 @@ class FSDPStrategy(FSDPStrategyBase):
             use_orig_params=self.cfg.fsdp_config.use_orig_params,
             cpu_offload=cpu_offload,
         )
+        apply_buffer_dtype_compatibility(fsdp_model)
         return fsdp_model
 
     @classmethod

@@ -19,12 +19,13 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/isaaclab_ppo_openpi_pi05
     project_name: rlinf
     experiment_name: "ci-test"
-    logger_backends: ["tensorboard"] # wandb, swanlab
+    logger_backends: null # tensorboard, wandb, swanlab
 
   max_epochs: 1
   max_steps: -1
@@ -51,7 +52,7 @@ algorithm:
   entropy_bonus: 0
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
 
@@ -67,8 +68,8 @@ env:
   train:
     rollout_epoch: 1
     total_num_envs: 4
-    max_episode_steps: 20
-    max_steps_per_rollout_epoch: 20
+    max_episode_steps: 5
+    max_steps_per_rollout_epoch: 5
     use_fixed_reset_state_ids: True
 
   eval:
@@ -86,7 +87,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: True
   pipeline_stage_num: 1
 
@@ -110,6 +111,8 @@ actor:
     num_steps: 5
     add_value_head: True
     openpi:
+      torch_compile: False
+      task: rl
       config_name: "pi05_isaaclab_stack_cube"
       num_images_in_input: 2
       noise_level: 0.5
@@ -132,7 +135,7 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
-    gradient_checkpointing: False # for openpi, gradient checkpointing is not supported, please do not change this value
+    gradient_checkpointing: False
     mixed_precision:
       param_dtype: ${actor.model.precision}
       reduce_dtype: ${actor.model.precision}

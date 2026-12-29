@@ -12,47 +12,63 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .accelerators import Accelerator, AcceleratorType, AcceleratorUtil, ProfileConfig
-from .hardware import (
-    Hardware,
-    HardwareConfig,
-    HardwareInfo,
-    HardwareResource,
-    NodeHardwareConfig,
-)
-from .robots import (
-    DOSW1HWConfig,
-    DOSW1HWInfo,
-    DualFrankaConfig,
-    DualFrankaHWInfo,
-    FrankaConfig,
-    FrankaHWInfo,
-    GimArmConfig,
-    GimArmHWInfo,
-    RobotAutoConfig,
-    Turtle2Config,
-    Turtle2HWInfo,
-)
+"""Hardware discovery and accelerator abstractions for the scheduler."""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .accelerators import (
+        Accelerator,
+        AcceleratorType,
+        AcceleratorUtil,
+        DeviceIpcRuntime,
+        ProfileConfig,
+    )
+    from .hardware import (
+        Hardware,
+        HardwareConfig,
+        HardwareInfo,
+        HardwareResource,
+        NodeHardwareConfig,
+    )
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "Accelerator": (".accelerators", "Accelerator"),
+    "AcceleratorType": (".accelerators", "AcceleratorType"),
+    "AcceleratorUtil": (".accelerators", "AcceleratorUtil"),
+    "DeviceIpcRuntime": (".accelerators", "DeviceIpcRuntime"),
+    "ProfileConfig": (".accelerators", "ProfileConfig"),
+    "Hardware": (".hardware", "Hardware"),
+    "HardwareConfig": (".hardware", "HardwareConfig"),
+    "HardwareInfo": (".hardware", "HardwareInfo"),
+    "HardwareResource": (".hardware", "HardwareResource"),
+    "NodeHardwareConfig": (".hardware", "NodeHardwareConfig"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve scheduler hardware exports on first attribute access."""
+    spec = _EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    value = getattr(importlib.import_module(mod_name, __name__), attr_name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "AcceleratorUtil",
     "Accelerator",
     "AcceleratorType",
+    "DeviceIpcRuntime",
     "ProfileConfig",
     "Hardware",
     "HardwareConfig",
     "HardwareInfo",
     "HardwareResource",
     "NodeHardwareConfig",
-    "DOSW1HWConfig",
-    "DOSW1HWInfo",
-    "DualFrankaConfig",
-    "DualFrankaHWInfo",
-    "FrankaConfig",
-    "FrankaHWInfo",
-    "GimArmConfig",
-    "GimArmHWInfo",
-    "RobotAutoConfig",
-    "Turtle2Config",
-    "Turtle2HWInfo",
 ]

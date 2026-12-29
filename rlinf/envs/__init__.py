@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from enum import Enum
+"""Public API for RLinf environments, sandboxes, registry, installer, and serving."""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
 
 from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 
@@ -20,144 +25,158 @@ from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 # simulator subprocesses they spawn alike. See ``rlinf.utils.robosuite_compat``.
 install_robosuite_egl_device_shim()
 
+if TYPE_CHECKING:
+    from .env import (
+        ActionContext,
+        Env,
+        EnvConfigPolicy,
+        EvalResult,
+        SandboxedEnv,
+        SandboxMode,
+        ShardConfig,
+        local_only,
+    )
+    from .host import HostCapabilities
+    from .install import EnvInstaller
+    from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
+    from .process import (
+        OffloadMode,
+        ProcessConfig,
+        StartMethod,
+        per_env,
+    )
+    from .registry import EnvRegistry, register_env
+    from .sandbox import (
+        BwrapSandbox,
+        ContainerSandbox,
+        ExecResult,
+        IsolationLevel,
+        LocalSandbox,
+        LocalWorkspaceSandbox,
+        NonoSandbox,
+        ProcessSandbox,
+        Sandbox,
+        SandboxCapabilities,
+        SandboxRegistry,
+        SandboxSpec,
+    )
+    from .serving import (
+        EnvClient,
+        EnvServer,
+        OpenEnvAdapter,
+        SyncEnvClient,
+    )
+    from .shell import ShellEnv
+    from .vector_env import BatchVectorEnv, VectorEnv
+    from .wrappers import (
+        WrapperContext,
+        WrapperSpec,
+        build_wrappers_from_cfg,
+    )
 
-class SupportedEnvType(Enum):
-    MANISKILL = "maniskill"
-    MANISKILL_RLT = "maniskill_rlt"
-    LIBERO = "libero"
-    ROBOTWIN = "robotwin"
-    ISAACLAB = "isaaclab"
-    METAWORLD = "metaworld"
-    BEHAVIOR = "behavior"
-    CALVIN = "calvin"
-    ROBOCASA = "robocasa"
-    ROBOCASA365 = "robocasa365"
-    REALWORLD = "realworld"
-    FRANKASIM = "frankasim"
-    HABITAT = "habitat"
-    OPENSORAWM = "opensora_wm"
-    WANWM = "wan_wm"
-    GENESIS = "genesis"
-    EMBODICHAIN = "embodichain"
-    ROBOVERSE = "roboverse"
-    D4RL = "d4rl"
-    DIFFUSION = "diffusion"
-    POLARIS = "polaris"
+
+_LAZY_EXPORTS: dict[str, str] = {
+    # env contracts & built-in pure-Python env
+    "ActionContext": ".env",
+    "BatchVectorEnv": ".vector_env",
+    "Env": ".env",
+    "EnvConfigPolicy": ".env",
+    "EvalResult": ".env",
+    "SandboxedEnv": ".env",
+    "SandboxMode": ".env",
+    "ShardConfig": ".env",
+    "ShellEnv": ".shell",
+    "VectorEnv": ".vector_env",
+    "local_only": ".env",
+    # manifest & registry
+    "EnvManifest": ".manifest",
+    "EnvRegistry": ".registry",
+    "LazyEnvLoader": ".manifest",
+    "ResourceSpec": ".manifest",
+    "register_env": ".registry",
+    # host capabilities & installer
+    "EnvInstaller": ".install",
+    "HostCapabilities": ".host",
+    # server, client & openenv
+    "EnvClient": ".serving.client",
+    "EnvServer": ".serving.server",
+    "OpenEnvAdapter": ".serving.openenv",
+    "SyncEnvClient": ".serving.client",
+    # process config & scatter helpers
+    "OffloadMode": ".process",
+    "ProcessConfig": ".process",
+    "StartMethod": ".process",
+    "per_env": ".process",
+    # sandboxes
+    "BwrapSandbox": ".sandbox",
+    "ContainerSandbox": ".sandbox",
+    "ExecResult": ".sandbox",
+    "IsolationLevel": ".sandbox",
+    "LocalSandbox": ".sandbox",
+    "LocalWorkspaceSandbox": ".sandbox",
+    "NonoSandbox": ".sandbox",
+    "ProcessSandbox": ".sandbox",
+    "Sandbox": ".sandbox",
+    "SandboxCapabilities": ".sandbox",
+    "SandboxRegistry": ".sandbox",
+    "SandboxSpec": ".sandbox",
+    # wrappers
+    "WrapperContext": ".wrappers",
+    "WrapperSpec": ".wrappers",
+    "build_wrappers_from_cfg": ".wrappers",
+}
+
+__all__ = [
+    "ActionContext",
+    "BatchVectorEnv",
+    "BwrapSandbox",
+    "ContainerSandbox",
+    "Env",
+    "EnvClient",
+    "EnvConfigPolicy",
+    "EnvInstaller",
+    "EnvManifest",
+    "EnvRegistry",
+    "EnvServer",
+    "EvalResult",
+    "ExecResult",
+    "HostCapabilities",
+    "IsolationLevel",
+    "LazyEnvLoader",
+    "LocalSandbox",
+    "LocalWorkspaceSandbox",
+    "NonoSandbox",
+    "OffloadMode",
+    "OpenEnvAdapter",
+    "ProcessConfig",
+    "ProcessSandbox",
+    "ResourceSpec",
+    "Sandbox",
+    "SandboxCapabilities",
+    "SandboxMode",
+    "SandboxRegistry",
+    "SandboxSpec",
+    "SandboxedEnv",
+    "ShardConfig",
+    "ShellEnv",
+    "StartMethod",
+    "SyncEnvClient",
+    "VectorEnv",
+    "WrapperContext",
+    "WrapperSpec",
+    "build_wrappers_from_cfg",
+    "local_only",
+    "per_env",
+    "register_env",
+]
 
 
-def get_env_cls(env_type: str, env_cfg=None):
-    """
-    Get environment class based on environment type.
-
-    Args:
-        env_type: Type of environment (e.g., "maniskill", "libero", "isaaclab", etc.)
-        env_cfg: Optional environment configuration. Required for "isaaclab" environment type.
-
-    Returns:
-        Environment class corresponding to the environment type.
-    """
-
-    env_type = SupportedEnvType(env_type)
-
-    if env_type == SupportedEnvType.MANISKILL:
-        if env_cfg.get("enable_offload", False):
-            from rlinf.envs.maniskill.maniskill_offload_env import ManiskillOffloadEnv
-
-            return ManiskillOffloadEnv
-        else:
-            from rlinf.envs.maniskill.maniskill_env import ManiskillEnv
-
-            return ManiskillEnv
-    elif env_type == SupportedEnvType.MANISKILL_RLT:
-        from rlinf.envs.maniskill.maniskill_rlt_env import ManiskillRLTEnv
-
-        return ManiskillRLTEnv
-    elif env_type == SupportedEnvType.LIBERO:
-        from rlinf.envs.libero.libero_env import LiberoEnv
-
-        return LiberoEnv
-    elif env_type == SupportedEnvType.ROBOTWIN:
-        from rlinf.envs.robotwin.robotwin_env import RoboTwinEnv
-
-        return RoboTwinEnv
-    elif env_type == SupportedEnvType.ISAACLAB:
-        from rlinf.envs.isaaclab import REGISTER_ISAACLAB_ENVS
-
-        if env_cfg is None:
-            raise ValueError(
-                "env_cfg is required for isaaclab environment type. "
-                "Please provide env_cfg.init_params.id to select the task."
-            )
-
-        task_id = env_cfg.init_params.id
-        assert task_id in REGISTER_ISAACLAB_ENVS, (
-            f"Task type {task_id} has not been registered! "
-            f"Available tasks: {list(REGISTER_ISAACLAB_ENVS.keys())}"
-        )
-        return REGISTER_ISAACLAB_ENVS[task_id]
-    elif env_type == SupportedEnvType.METAWORLD:
-        from rlinf.envs.metaworld.metaworld_env import MetaWorldEnv
-
-        return MetaWorldEnv
-    elif env_type == SupportedEnvType.BEHAVIOR:
-        from rlinf.envs.behavior.behavior_env import BehaviorEnv
-
-        return BehaviorEnv
-    elif env_type == SupportedEnvType.CALVIN:
-        from rlinf.envs.calvin.calvin_gym_env import CalvinEnv
-
-        return CalvinEnv
-    elif env_type == SupportedEnvType.ROBOCASA:
-        from rlinf.envs.robocasa.robocasa_env import RobocasaEnv
-
-        return RobocasaEnv
-    elif env_type == SupportedEnvType.ROBOCASA365:
-        from rlinf.envs.robocasa365.robocasa365_env import Robocasa365Env
-
-        return Robocasa365Env
-    elif env_type == SupportedEnvType.REALWORLD:
-        from rlinf.envs.realworld import RealWorldEnv
-
-        return RealWorldEnv
-    elif env_type == SupportedEnvType.HABITAT:
-        from rlinf.envs.habitat.habitat_env import HabitatEnv
-
-        return HabitatEnv
-    elif env_type == SupportedEnvType.FRANKASIM:
-        from rlinf.envs.frankasim.frankasim_env import FrankaSimEnv
-
-        return FrankaSimEnv
-    elif env_type == SupportedEnvType.GENESIS:
-        from rlinf.envs.genesis.genesis_env import GenesisEnv
-
-        return GenesisEnv
-    elif env_type == SupportedEnvType.OPENSORAWM:
-        from rlinf.envs.world_model.world_model_opensora_env import OpenSoraEnv
-
-        return OpenSoraEnv
-    elif env_type == SupportedEnvType.WANWM:
-        from rlinf.envs.world_model.world_model_wan_env import WanEnv
-
-        return WanEnv
-    elif env_type == SupportedEnvType.EMBODICHAIN:
-        from rlinf.envs.embodichain.embodichain_env import EmbodiChainEnv
-
-        return EmbodiChainEnv
-    elif env_type == SupportedEnvType.ROBOVERSE:
-        from rlinf.envs.roboverse.roboverse_env import RoboVerseEnv
-
-        return RoboVerseEnv
-    elif env_type == SupportedEnvType.D4RL:
-        from rlinf.envs.d4rl.d4rl_env import D4RLEnv
-
-        return D4RLEnv
-    elif env_type == SupportedEnvType.DIFFUSION:
-        from rlinf.envs.diffusion import GenerationEnv
-
-        return GenerationEnv
-    elif env_type == SupportedEnvType.POLARIS:
-        from rlinf.envs.polaris.polaris_env import PolarisEnv
-
-        return PolarisEnv
-    else:
-        raise NotImplementedError(f"Environment type {env_type} not implemented")
+def __getattr__(name: str) -> Any:
+    """Resolve environment runtime and sandbox exports lazily (zero torch/ray)."""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(mod_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

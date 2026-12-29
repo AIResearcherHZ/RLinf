@@ -33,16 +33,23 @@ from rlinf.config import torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, Worker
-from rlinf.scheduler.dynamic_scheduler.manager import RolloutScalingScheduler
-from rlinf.scheduler.dynamic_scheduler.utils import get_scheduler_channel
 from rlinf.utils.data_process import process_image_data
 from rlinf.utils.placement import ModelParallelComponentPlacement
+from rlinf.workers.dynamic_scheduler.manager import RolloutScalingScheduler
+from rlinf.workers.dynamic_scheduler.utils import get_scheduler_channel
 from rlinf.workers.rollout.utils import RunningStatusManager, print_vllm_outputs
 
 from . import VLLM_WORKER_CLS, VLLMExecutor
 
 
 class VLLMWorker(Worker):
+    """vLLM-backed rollout worker for LLM response generation.
+
+    Owns an asynchronous vLLM engine instance that consumes rollout requests
+    over channels and returns sampled responses with optional logprobs.
+    Receives updated policy weights from actor workers between training steps.
+    """
+
     def __init__(self, config: DictConfig, placement: ModelParallelComponentPlacement):
         Worker.__init__(self)
         self._cfg = config
@@ -53,6 +60,7 @@ class VLLMWorker(Worker):
         self._sampling_params = self._get_sampling_params_from_config()
         self._tokenizer = self._load_tokenizer()
         self._vllm_engine = None
+        self._async_engine = None
 
         self._validate_sampling_params = SamplingParams(temperature=0, max_tokens=32)
         self._validate_prompts = [
@@ -100,6 +108,10 @@ class VLLMWorker(Worker):
         os.environ["VLLM_ATTENTION_BACKEND"] = self._cfg.rollout.vllm.attention_backend
         # set True to use AsyncMPClient, which uses async calls.
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "1"
+        # Reserve a node-unique, non-ephemeral port via RLinf's PortLock so
+        # concurrent VLLMWorker actors do not collide in vLLM's unlocked
+        # get_open_port() during MultiprocExecutor startup.
+        os.environ["VLLM_PORT"] = str(self.acquire_free_port())
         if self._cfg.rollout.vllm.torch_profiler_dir is not None:
             os.environ["VLLM_TORCH_PROFILER_DIR"] = (
                 self._cfg.rollout.vllm.torch_profiler_dir
@@ -165,8 +177,7 @@ class VLLMWorker(Worker):
                 input_ids=prompt_ids,
                 sampling_params=self._validate_sampling_params,
             )
-        for request_output in vllm_outputs:
-            print_vllm_outputs(request_output, self._tokenizer)
+        print_vllm_outputs(vllm_outputs)
 
     async def offload_engine(self) -> None:
         """
@@ -181,6 +192,10 @@ class VLLMWorker(Worker):
         """
         await self._async_engine.collective_rpc("sync_hf_weight")
         await self._async_engine.reset_prefix_cache()
+
+    async def onload_kv_cudagraph(self) -> None:
+        """Onload KV cache + cuda graph deferred from sync_hf_weight (collocate)."""
+        await self._async_engine.collective_rpc("onload_kv_cudagraph")
 
     async def _get_output_from_async_generator(
         self, async_generator: AsyncGenerator[RequestOutput, None]
@@ -327,6 +342,14 @@ class VLLMWorker(Worker):
             task: asyncio.Task = self._running_generate_tasks.pop(request_id, None)
             if task is not None:
                 task.cancel()
+
+    def stop(self):
+        """Stop the vLLM async engine and its EngineCore background process."""
+        if self._async_engine is not None:
+            self.log_info(f"Stopping VLLM worker {self._rank} ...")
+            self._async_engine.shutdown()
+            self._async_engine = None
+            self.log_info(f"VLLM worker {self._rank} stopped.")
 
     async def init_worker(self) -> None:
         """

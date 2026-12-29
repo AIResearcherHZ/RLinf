@@ -1,5 +1,5 @@
-RL on π\ :sub:`0`\  and π\ :sub:`0.5`\  Models
-==================================================================
+OpenPI RL
+=========
 
 .. |huggingface| image:: /_static/svg/hf-logo.svg
    :width: 16px
@@ -10,17 +10,19 @@ RL on π\ :sub:`0`\  and π\ :sub:`0.5`\  Models
    :align: center
    :width: 35%
 
-   The π\ :sub:`0`\  / π\ :sub:`0.5`\  flow-based VLA models.
+   OpenPI π₀ / π₀.₅ flow-based VLA models.
 
-Fine-tune the **π**\ :sub:`0`\  and **π**\ :sub:`0.5`\  flow-based VLA models with
+Fine-tune the **π₀** and **π₀.₅** flow-based VLA models with
 reinforcement learning (PPO / GRPO) across several simulators using RLinf. For the full
 method, see the paper
 `πRL: Online RL Fine-Tuning for Flow-Based Vision-Language-Action Models <https://arxiv.org/abs/2510.25889>`__.
 
+To cold-start an SFT checkpoint first, see :doc:`OpenPI SFT <sft_openpi>`.
+
 Overview
 --------
 
-RL-fine-tune π\ :sub:`0`\  / π\ :sub:`0.5`\  on LIBERO, ManiSkill, MetaWorld, and CALVIN with PPO or GRPO.
+RL-fine-tune π₀ / π₀.₅ on LIBERO, ManiSkill, MetaWorld, and CALVIN with PPO or GRPO.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -43,10 +45,10 @@ RL-fine-tune π\ :sub:`0`\  / π\ :sub:`0.5`\  on LIBERO, ManiSkill, MetaWorld, 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      1 node · GPUs
+      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
 
-| **You'll do:** install → download an SFT checkpoint → pick a config → launch ``run_embodiment.sh`` → watch ``env/success_once``.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a π\ :sub:`0`\  / π\ :sub:`0.5`\  SFT checkpoint (steps below).
+| **You'll do:** install → download an SFT checkpoint → pick a config → run ``rlinf train`` → watch ``env/success_once``.
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a π₀ / π₀.₅ SFT checkpoint (steps below).
 
 Tasks
 ~~~~~
@@ -96,384 +98,559 @@ Observation and Action
    * - Prompt
      - Environment-provided natural-language task description consumed by the VLA processor.
 
-π\ :sub:`0`\  / π\ :sub:`0.5`\  train with PPO (actor-critic; GAE, ratio clipping, value clipping, entropy regularization) or GRPO (group-relative advantages over *G* sampled actions).
+π₀ / π₀.₅ train with PPO (actor-critic; GAE, ratio clipping, value clipping, entropy regularization) or GRPO (group-relative advantages over *G* sampled actions).
 
-Installation
-------------
+.. _pi0-hardware:
+
+Setup and Run
+-------------
 
 .. include:: _setup_common.rst
 
-**Option 1: Docker image** — image tag ``agentic-rlinf0.4-maniskill_libero``:
+NVIDIA CUDA supports all four environments listed above (select **π₀** or **π₀.₅** below). AMD ROCm, Huawei Ascend CANN, Moore Threads MUSA, and Kunlunxin XPU support OpenPI π₀ / π₀.₅ on LIBERO and ManiSkill through the shared platform installer and scheduler device API; ManiSkill uses CPU simulation on non-CUDA backends, and MUSA also requires vendor simulator packages.
 
-.. code:: bash
+.. tab-set::
 
-   docker run -it --rm --gpus all \
-      --shm-size 20g \
-      --network host \
-      --name rlinf \
-      -v .:/workspace/RLinf \
-      rlinf/rlinf:agentic-rlinf0.4-maniskill_libero
-      # For mainland China users, you can use the following for better download speed:
-      # docker.1ms.run/rlinf/rlinf:agentic-rlinf0.4-maniskill_libero
+   .. tab-item:: π₀
+      :sync: pi0
 
-Please switch to the corresponding virtual environment via the built-in `switch_env` utility in the image:
+      **1. Install**
 
-.. code:: bash
+      .. code-block:: bash
 
-   source switch_env openpi
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
-**Option 2: Custom Environment**
+      **2. Download**
 
-Install dependencies directly in your environment by running the following command:
-
-.. code:: bash
+      Download the LIBERO Spatial, Object, and Goal SFT checkpoint (also available on `ModelScope <https://www.modelscope.cn/models/RLinf/RLinf-Pi0-SFT-Spatial-Object-Goal>`__), or pick another environment from the table below:
 
-   # For mainland China users, you can add the `--use-mirror` flag to the install.sh command for better download speed.
-
-   bash requirements/install.sh embodied --model openpi --env maniskill_libero
-   source .venv/bin/activate
-
---------------
+      .. code-block:: bash
 
-Download the Model
-------------------
+         hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir ./RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
 
-Before starting training, you need to download the corresponding pretrained models. For example, for Spatial, Object, Goal task types in the LIBERO environment, you can download them as follows:
+      .. list-table:: **π₀ Model List**
+         :header-rows: 1
+         :widths: 15 25 15 12 12
 
-.. code:: bash
+         * - Environment
+           - Task Description
+           - SFT Model
+           - Flow-SDE
+           - Flow-Noise
 
-   # Download the Spatial-Object-Goal model (choose either method)
-   # Method 1: Using git clone
-   git lfs install
-   git clone https://huggingface.co/RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
+         * - LIBERO
+           - Spatial, Object, Goal
+           - |huggingface| `SFT Model <https://huggingface.co/RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT>`__
+           - -
+           - -
 
-   # Method 2: Using huggingface-hub
-   # For mainland China users, you can use the following for better download speed:
-   # export HF_ENDPOINT=https://hf-mirror.com
-   pip install huggingface-hub
-   hf download RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT --local-dir RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT
+         * - LIBERO
+           - Long
+           - |huggingface| `SFT Model <https://huggingface.co/RLinf/RLinf-Pi0-LIBERO-Long-SFT>`__
+           - -
+           - -
 
-Alternatively, you can download the model from ModelScope: https://www.modelscope.cn/models/RLinf/RLinf-Pi0-SFT-Spatial-Object-Goal.
+         * - ManiSkill3
+           - Multi-task
+           - |huggingface| `38.4% <https://huggingface.co/RLinf/RLinf-Pi0-ManiSkill-25Main-SFT>`__
+           - |huggingface| `78.8% <https://huggingface.co/RLinf/RLinf-Pi0-ManiSkill-25Main-RL-FlowSDE>`__
+           - |huggingface| `77.8% <https://huggingface.co/RLinf/RLinf-Pi0-ManiSkill-25Main-RL-FlowNoise>`__
 
-Of course, RLinf also provides pretrained models for other environments. The model list is as follows:
-
-.. list-table:: **π**\ :sub:`0`\  **Model List**
-   :header-rows: 1
-   :widths: 15 25 15 12 12
+         * - MetaWorld
+           - MT50
+           - |huggingface| `50.8% <https://huggingface.co/RLinf/RLinf-Pi0-MetaWorld-SFT>`__
+           - |huggingface| `78.1% <https://huggingface.co/RLinf/RLinf-Pi0-MetaWorld-RL-FlowSDE>`__
+           - |huggingface| `85.8% <https://huggingface.co/RLinf/RLinf-Pi0-MetaWorld-RL-FlowNoise>`__
 
-   * - Environment
-     - Task Description
-     - SFT Model
-     - Flow-SDE
-     - Flow-Noise
+         * - CALVIN
+           - ABC-D
+           - |huggingface| `57.5% <https://huggingface.co/RLinf/RLinf-Pi0-CALVIN-ABC-D-SFT>`__
+           - |huggingface| `61.7% <https://huggingface.co/RLinf/RLinf-Pi0-CALVIN-ABC-D-RL-FlowSDE>`__
+           - |huggingface| `59.9% <https://huggingface.co/RLinf/RLinf-Pi0-CALVIN-ABC-D-RL-FlowNoise>`__
 
-   * - LIBERO
-     - Spatial, Object, Goal
-     - |huggingface| `SFT Model <https://huggingface.co/RLinf/RLinf-Pi0-LIBERO-Spatial-Object-Goal-SFT>`__
-     - -
-     - -
+      .. include:: _model_path.rst
 
-   * - LIBERO
-     - Long
-     - |huggingface| `SFT Model <https://huggingface.co/RLinf/RLinf-Pi0-LIBERO-Long-SFT>`__
-     - -
-     - -
+      **3. Launch**
 
-   * - ManiSkill3
-     - Multi-task
-     - |huggingface| `38.4% <https://huggingface.co/RLinf/RLinf-Pi0-ManiSkill-25Main-SFT>`__
-     - |huggingface| `78.8% <https://huggingface.co/RLinf/RLinf-Pi0-ManiSkill-25Main-RL-FlowSDE>`__
-     - |huggingface| `77.8% <https://huggingface.co/RLinf/RLinf-Pi0-ManiSkill-25Main-RL-FlowNoise>`__
+      Shipped π₀ LIBERO configs under ``examples/embodiment/config/`` (see :doc:`Placement <../../concepts/placement>` to customize GPU layout):
 
-   * - MetaWorld
-     - MT50
-     - |huggingface| `50.8% <https://huggingface.co/RLinf/RLinf-Pi0-MetaWorld-SFT>`__
-     - |huggingface| `78.1% <https://huggingface.co/RLinf/RLinf-Pi0-MetaWorld-RL-FlowSDE>`__
-     - |huggingface| `85.8% <https://huggingface.co/RLinf/RLinf-Pi0-MetaWorld-RL-FlowNoise>`__
+      .. list-table::
+         :header-rows: 1
+         :widths: 30 70
 
-   * - CALVIN
-     - ABC-D
-     - |huggingface| `57.5% <https://huggingface.co/RLinf/RLinf-Pi0-CALVIN-ABC-D-SFT>`__
-     - |huggingface| `61.7% <https://huggingface.co/RLinf/RLinf-Pi0-CALVIN-ABC-D-RL-FlowSDE>`__
-     - |huggingface| `59.9% <https://huggingface.co/RLinf/RLinf-Pi0-CALVIN-ABC-D-RL-FlowNoise>`__
+         * - Recipe
+           - Config
+         * - π₀ + PPO (Spatial / Quickstart)
+           - ``libero_spatial_ppo_openpi.yaml`` · ``libero_spatial_ppo_openpi_quickstart.yaml``
+         * - π₀ + PPO / GRPO (LIBERO-10)
+           - ``libero_10_ppo_openpi.yaml`` · ``libero_10_grpo_openpi.yaml``
 
-.. list-table:: **π**\ :sub:`0.5`\  **Model List**
-   :header-rows: 1
-   :widths: 15 25 15 12 12
-   :align: left
+      Launch LIBERO Spatial PPO training:
 
-   * - Environment
-     - Task Description
-     - SFT Model
-     - Flow-SDE
-     - Flow-Noise
-
-   * - LIBERO
-     - Spatial, Object, Goal, Long
-     - |huggingface| `SFT Model <https://huggingface.co/RLinf/RLinf-Pi05-LIBERO-SFT>`__
-     - -
-     - -
+      .. code-block:: bash
 
-   * - ManiSkill3
-     - Multi-task
-     - |huggingface| `40.1% <https://huggingface.co/RLinf/RLinf-Pi05-ManiSkill-25Main-SFT>`__
-     - |huggingface| `90.9% <https://huggingface.co/RLinf/RLinf-Pi05-ManiSkill-25Main-RL-FlowSDE>`__
-     - |huggingface| `89.7% <https://huggingface.co/RLinf/RLinf-Pi05-ManiSkill-25Main-RL-FlowNoise>`__
+         rlinf train libero_spatial_ppo_openpi
 
-   * - MetaWorld
-     - MT50
-     - |huggingface| `43.8% <https://huggingface.co/RLinf/RLinf-Pi05-MetaWorld-SFT>`__
-     - |huggingface| `70.7% <https://huggingface.co/RLinf/RLinf-Pi05-MetaWorld-RL-FlowSDE>`__
-     - |huggingface| `66.1% <https://huggingface.co/RLinf/RLinf-Pi05-MetaWorld-RL-FlowNoise>`__
+      Pass ``libero_spatial_ppo_openpi_quickstart`` on smaller GPU setups. For standalone evaluation, see :doc:`evaluation <../../evaluations/index>`.
 
-   * - CALVIN
-     - ABC-D
-     - |huggingface| `61.3% <https://huggingface.co/RLinf/RLinf-Pi05-CALVIN-ABC-D-SFT>`__
-     - |huggingface| `87.0% <https://huggingface.co/RLinf/RLinf-Pi05-CALVIN-ABC-D-RL-FlowSDE>`__
-     - |huggingface| `84.5% <https://huggingface.co/RLinf/RLinf-Pi05-CALVIN-ABC-D-RL-FlowNoise>`__
+   .. tab-item:: π₀.₅
+      :sync: pi05
 
-After downloading, please make sure to specify the model path correctly in your configuration file.
+      **1. Install**
 
-Run It
-------
+      .. code-block:: bash
 
-**1. Key Cluster Configuration**
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
-.. code:: yaml
+      **2. Download**
 
-   cluster:
-      num_nodes: 1
-      component_placement:
-         env: 0-3
-         rollout: 4-7
-         actor: 0-7
+      Download the LIBERO SFT checkpoint (covers Spatial, Object, Goal, and Long), or pick another environment from the table below:
 
-   rollout:
-      pipeline_stage_num: 2
+      .. code-block:: bash
 
-Here you can flexibly configure the GPU count for env, rollout, and
-actor components.
-Additionally, by setting ``pipeline_stage_num = 2`` in the
-configuration, you can achieve pipeline overlap between rollout and
-env, improving rollout efficiency.
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
 
-.. code:: yaml
+      .. list-table:: **π₀.₅ Model List**
+         :header-rows: 1
+         :widths: 15 25 15 12 12
 
-   cluster:
-      num_nodes: 1
-      component_placement:
-         env,rollout,actor: all
+         * - Environment
+           - Task Description
+           - SFT Model
+           - Flow-SDE
+           - Flow-Noise
 
-You can also reconfigure the placement to achieve complete sharing,
-where env, rollout, and actor components all share all GPUs.
+         * - LIBERO
+           - Spatial, Object, Goal, Long
+           - |huggingface| `SFT Model <https://huggingface.co/RLinf/RLinf-Pi05-LIBERO-SFT>`__
+           - -
+           - -
 
-.. code:: yaml
+         * - ManiSkill3
+           - Multi-task
+           - |huggingface| `40.1% <https://huggingface.co/RLinf/RLinf-Pi05-ManiSkill-25Main-SFT>`__
+           - |huggingface| `90.9% <https://huggingface.co/RLinf/RLinf-Pi05-ManiSkill-25Main-RL-FlowSDE>`__
+           - |huggingface| `89.7% <https://huggingface.co/RLinf/RLinf-Pi05-ManiSkill-25Main-RL-FlowNoise>`__
 
-   cluster:
-      num_nodes: 1
-      component_placement:
-         env: 0-1
-         rollout: 2-5
-         actor: 6-7
+         * - MetaWorld
+           - MT50
+           - |huggingface| `43.8% <https://huggingface.co/RLinf/RLinf-Pi05-MetaWorld-SFT>`__
+           - |huggingface| `70.7% <https://huggingface.co/RLinf/RLinf-Pi05-MetaWorld-RL-FlowSDE>`__
+           - |huggingface| `66.1% <https://huggingface.co/RLinf/RLinf-Pi05-MetaWorld-RL-FlowNoise>`__
 
-You can also reconfigure the placement to achieve complete separation,
-where env, rollout, and actor components each use their own GPUs without
-interference, eliminating the need for offload functionality.
+         * - CALVIN
+           - ABC-D
+           - |huggingface| `61.3% <https://huggingface.co/RLinf/RLinf-Pi05-CALVIN-ABC-D-SFT>`__
+           - |huggingface| `87.0% <https://huggingface.co/RLinf/RLinf-Pi05-CALVIN-ABC-D-RL-FlowSDE>`__
+           - |huggingface| `84.5% <https://huggingface.co/RLinf/RLinf-Pi05-CALVIN-ABC-D-RL-FlowNoise>`__
 
---------------
+      .. include:: _model_path.rst
 
-**2. Model Key Parameter Configuration**
+      **3. Launch**
 
-**2.1 Model Parameters**
+      Shipped π₀.₅ LIBERO configs under ``examples/embodiment/config/`` (see :doc:`Placement <../../concepts/placement>` to customize GPU layout):
 
-.. code:: yaml
+      .. list-table::
+         :header-rows: 1
+         :widths: 30 70
 
-   openpi:
-     noise_level: 0.5 # default noise intensity for flow_sde
-     noise_logvar_range: [0.08, 0.16] # default learnable noise range for flow_noise
-     action_chunk: ${actor.model.num_action_chunks}
-     num_steps: ${actor.model.num_steps}
-     train_expert_only: True
-     action_env_dim: ${actor.model.action_dim}
-     noise_method: "flow_sde" # flow_sde, flow_noise
-     add_value_head: False
-     pi05: False
-     value_after_vlm: False
+         * - Recipe
+           - Config
+         * - π₀.₅ + PPO (Spatial)
+           - ``libero_spatial_ppo_openpi_pi05.yaml``
+         * - π₀.₅ + PPO / GRPO (LIBERO-10)
+           - ``libero_10_ppo_openpi_pi05.yaml`` · ``libero_10_grpo_openpi_pi05.yaml``
 
-- Set different flow-matching steps via ``num_steps``.
+      Launch LIBERO-10 PPO training:
 
-- Use different noise injection methods by modifying ``noise_method``. We provide two options:
-  `flow_sde <https://arxiv.org/abs/2505.05470>`__ and
-  `flow_noise <https://arxiv.org/abs/2505.22094>`__.
-  ``noise_level`` controls the noise intensity for ``flow_sde``, and ``noise_logvar_range`` controls the learnable noise range for ``flow_noise``.
+      .. code-block:: bash
 
-- Enable π\ :sub:`0.5`\  model by setting ``pi05: True``.
+         rlinf train libero_10_ppo_openpi_pi05
 
-- Control the critic position via ``value_after_vlm``: when True, the critic is connected after the VLM module output; when False, the critic input is from the action expert module output.
+      For standalone evaluation, see :doc:`evaluation <../../evaluations/index>` (or :doc:`RTC <../../guides/rtc>` for π₀.₅ inference latency hiding).
 
-**2.2 Algorithm Configuration**
+   .. tab-item:: AMD ROCm
+      :sync: rocm
 
-In the paper, we provide two technical approaches, flow-noise and flow-sde, to fine-tune π\ :sub:`0`\  and π\ :sub:`0.5`\  models. Specifically, you can choose different technical approaches by switching the following configuration:
+      ROCm uses PyTorch's CUDA-compatible API, so OpenPI follows the shared AMD accelerator and installation path.
 
-.. code:: yaml
+      **1. Install (LIBERO)**
 
-   algorithm:
-      entropy_bonus: 0.0 # entropy regularization coefficient, set to 0.0 for flow-sde, 0.005 for flow-noise
-   openpi:
-     noise_method: "flow_sde" # [flow_sde,flow_noise] noise injection method, flow-sde introduces noise through ode-sde transformation, flow-noise introduces noise through noise network
-     noise_level: 0.5 # noise intensity for flow-sde
-     noise_logvar_range: [0.08, 0.16] # learnable noise range for flow-noise
-     joint_logprob: False # whether to optimize joint probability density function. For flow-sde, please set to False. For flow-noise, please set to True.
+      .. include:: _amd_libero.rst
 
-For example, for complete parameter settings of flow-sde, please refer to ``libero_spatial_ppo_openpi.yaml``; for complete parameter settings of flow-noise, please refer to ``maniskill_ppo_openpi.yaml``.
+      Inside the container, or directly on a host with ROCm installed, create the OpenPI LIBERO environment (omit ``--rocm`` to detect the installed version):
 
-**2.3 LoRA Settings**
+      .. code-block:: bash
 
-.. code:: yaml
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
 
-   model:
-     is_lora: True
-     lora_rank: 8
-     gradient_checkpointing: False
+      **2. Download**
 
-If you want to use LoRA (Low-Rank Adaptation) to fine-tune the VLM part, please set ``is_lora: True`` and configure the ``lora_rank`` parameter. Note that gradient checkpointing is currently **not supported**, please keep ``gradient_checkpointing: False``.
+      Download the π₀.₅ LIBERO SFT checkpoint (or pick another checkpoint from the model list in the **π₀** or **π₀.₅** tab):
 
-⭐ **2.4 Minimum Test Case** ⭐
+      .. code-block:: bash
 
-If you encounter OOM errors or want to implement a minimum test case with as few resources as possible, you can refer to ``libero_spatial_ppo_openpi_quickstart.yaml``.
-Compared to the standard task configuration, we have made the following modifications:
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
 
-.. code:: yaml
+      .. include:: _model_path.rst
 
-   env.train.rollout_epoch: 8 -> 2
-   env.train.total_num_envs: 64 -> 32
-   actor.micro_batch_size: 128 -> 64
-   actor.global_batch_size: 2048 -> 256
-   actor.optim.lr: 5e-6 -> 1e-6
-   actor.enable_offload: False -> True
-   rollout.enable_offload: False -> True
+      **3. Launch LIBERO**
 
-On 4 H100 GPUs, we compared the results of standard parameters and minimum test parameters, and found that their performance is almost the same at the same time: (minimum test parameters optimize faster per round, but converge slower)
+      Set the model path in ``examples/embodiment/config/libero_10_ppo_openpi_pi05.yaml`` and enable software rendering (or ``egl`` on supported Radeon GPUs) in the active environment:
 
-.. image:: https://github.com/user-attachments/assets/80d098f6-5286-4ff4-89be-547f43a4dc86
-   :alt: Minimum test case comparison
-   :width: 95%
-   :align: center
+      .. include:: _libero_osmesa.rst
 
-If you still encounter OOM issues under the minimum parameter configuration, we provide the following solutions:
+      .. code-block:: bash
 
-**If OOM occurs during the rollout stage:**
+         rlinf train libero_10_ppo_openpi_pi05
 
-- Try replacing the rendering engine from ``egl`` to ``osmesa``
-- Further reduce ``env.train.total_num_envs`` from 32 to 16, but increase ``env.train.rollout_epoch`` from 2 to 4 to ensure the total number of environments per rollout round remains consistent
-- Check if actor's ``enable_offload`` is enabled, and set it to ``True`` if it is ``False``
+      **ManiSkill on AMD ROCm**
 
-**If OOM occurs during the actor stage:**
+      Install the combined ManiSkill and LIBERO environment for OpenPI:
 
-- Try reducing ``micro_batch_size`` from 64 to 32, keeping ``global_batch_size`` at 256
-- Check if rollout's ``enable_offload`` is enabled, and set it to ``True`` if it is ``False``
+      .. code-block:: bash
 
-.. note::
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
-   If you encounter a mismatch between ``micro_batch_size`` and ``global_batch_size``, ensure that ``global_batch_size`` is an integer multiple of ``micro_batch_size`` × number of GPUs.
+      Configure CPU simulation:
 
-**2.5 Model Evaluation**
+      .. include:: _maniskill_non_cuda.rst
 
-For models after SFT or RL training, we provide two evaluation methods:
+      For π₀.₅, download ``RLinf/RLinf-Pi05-ManiSkill-25Main-SFT`` and set the model path in ``examples/embodiment/config/maniskill_ppo_openpi_pi05.yaml`` (π₀ uses ``maniskill_ppo_openpi.yaml``). Adjust placement and batch sizes for your devices, then launch:
 
-- Use RLinf's unified evaluation script; see :doc:`evaluation <../../evaluations/index>` for evaluation. This method supports parallel environment evaluation, which is fast, but only supports outputting the success rate of the entire task.
-- To hide inference latency during evaluation or deployment, π\ :sub:`0.5`\  is also integrated with RTC, which overlaps action-chunk execution with the next chunk's inference; see :doc:`RTC <../../guides/rtc>`.
+      .. code-block:: bash
 
-.. note::
+         rlinf train maniskill_ppo_openpi_pi05
 
-   ``Metaworld`` currently do not support the evaluation mode with ``env.eval.auto_reset=True``. It is recommended to use individual script files for model evaluation.
+   .. tab-item:: Huawei Ascend CANN
+      :sync: ascend
 
-- Use individual script files for model evaluation, refer to the example `README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__. This method's evaluation scripts are consistent with the official evaluation scripts provided by ``openpi``, supporting output of success rates for each subtask, but it is slower.
+      Use the Ascend LIBERO container or a host with CANN and the NPU driver installed.
 
-**3. Configuration Files**
+      **1. Install (LIBERO)**
 
-Using libero-10 as an example, the configuration files for π\ :sub:`0`\  and π\ :sub:`0.5`\  are:
+      .. include:: _ascend_libero.rst
 
-- π\ :sub:`0`\ + PPO:
-   ``examples/embodiment/config/libero_10_ppo_openpi.yaml``
-- π\ :sub:`0`\ + GRPO:
-   ``examples/embodiment/config/libero_10_grpo_openpi.yaml``
-- π\ :sub:`0.5`\ + PPO:
-   ``examples/embodiment/config/libero_10_ppo_openpi_pi05.yaml``
-- π\ :sub:`0.5`\ + GRPO:
-   ``examples/embodiment/config/libero_10_grpo_openpi_pi05.yaml``
+      The published LIBERO image does not contain an OpenPI environment. Create one inside that container, or run the same command directly on an Ascend host (adds the matching ``torch-npu`` package and skips CUDA flash-attention):
 
---------------
+      .. code-block:: bash
 
-**4. Launch Command**
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
 
-To start training with a chosen configuration, run the following
-command:
+      .. include:: _ascend_torch.rst
 
-::
+      **2. Download**
 
-   bash examples/embodiment/run_embodiment.sh CHOSEN_CONFIG
+      Download the π₀.₅ LIBERO SFT checkpoint (or pick another checkpoint from the model list in the **π₀** or **π₀.₅** tab):
 
-For example, to train the π\ :sub:`0`\  model using the PPO algorithm in
-the LIBERO environment, run:
+      .. code-block:: bash
 
-::
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
 
-   bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_openpi_quickstart
+      .. include:: _model_path.rst
 
---------------
+      **3. Launch LIBERO**
+
+      Set the model path in ``examples/embodiment/config/libero_10_ppo_openpi_pi05.yaml`` and enable software rendering in the active environment:
+
+      .. include:: _libero_osmesa.rst
+
+      .. code-block:: bash
+
+         rlinf train libero_10_ppo_openpi_pi05
+
+      **ManiSkill on Huawei Ascend CANN**
+
+      Install the combined ManiSkill and LIBERO environment for OpenPI:
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      Configure CPU simulation:
+
+      .. include:: _maniskill_non_cuda.rst
+
+      For π₀.₅, download ``RLinf/RLinf-Pi05-ManiSkill-25Main-SFT`` and set the model path in ``examples/embodiment/config/maniskill_ppo_openpi_pi05.yaml`` (π₀ uses ``maniskill_ppo_openpi.yaml``). Adjust placement and batch sizes for your devices, then launch:
+
+      .. code-block:: bash
+
+         rlinf train maniskill_ppo_openpi_pi05
+
+   .. tab-item:: Moore Threads MUSA
+      :sync: musa
+
+      MUSA reuses the image's Python, PyTorch, and ``torch_musa`` through a virtual environment with system site-packages enabled. The installer preserves those vendor packages and skips CUDA-only dependencies.
+
+      **1. Install (LIBERO)**
+
+      .. include:: _musa_libero.rst
+
+      Inside the container, create the OpenPI LIBERO environment:
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --model openpi --env libero && source .venv/bin/activate
+
+      If a Transformers model path requests ``attn_implementation: flash_attention_2`` and Transformers cannot detect the vendor package, select ``sdpa`` instead.
+
+      **2. Download**
+
+      Download the π₀.₅ LIBERO SFT checkpoint (or pick another checkpoint from the model list in the **π₀** or **π₀.₅** tab):
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
+
+      .. include:: _model_path.rst
+
+      **3. Launch LIBERO**
+
+      Set the model path in ``examples/embodiment/config/libero_10_ppo_openpi_pi05.yaml`` and enable software rendering in the active environment:
+
+      .. include:: _libero_osmesa.rst
+
+      .. code-block:: bash
+
+         rlinf train libero_10_ppo_openpi_pi05
+
+      **ManiSkill on Moore Threads MUSA**
+
+      Use the vendor simulator image and its existing OpenPI environment:
+
+      .. include:: _musa_maniskill.rst
+
+      .. code-block:: bash
+
+         source switch_env openpi
+
+      Configure CPU simulation:
+
+      .. include:: _maniskill_non_cuda.rst
+
+      For π₀.₅, download ``RLinf/RLinf-Pi05-ManiSkill-25Main-SFT`` and set the model path in ``examples/embodiment/config/maniskill_ppo_openpi_pi05.yaml`` (π₀ uses ``maniskill_ppo_openpi.yaml``). Adjust placement and batch sizes for your devices, then launch:
+
+      .. code-block:: bash
+
+         rlinf train maniskill_ppo_openpi_pi05
+
+   .. tab-item:: Kunlunxin XPU
+      :sync: kunlun
+
+      **1. Install**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      Inside the container, create and activate the OpenPI environment.
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      The model image includes a preconfigured OpenPI environment. Inside the container, activate the environment and install the RLinf CLI.
+
+      .. code-block:: bash
+
+         source switch_env openpi
+         pip install rlinf-cli
+
+      **2. Download**
+
+      Download the π₀.₅ LIBERO SFT checkpoint or select another LIBERO checkpoint from the model list on the **π₀** or **π₀.₅** tab.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --local-dir ./RLinf-Pi05-LIBERO-SFT
+
+      .. include:: _model_path.rst
+
+      **3. Launch LIBERO**
+
+      Choose the YAML configuration that matches the model version and task. To train π₀.₅ on LIBERO Spatial with GRPO, set the model path in ``examples/embodiment/config/libero_spatial_grpo_openpi_pi05.yaml`` and adjust the training parameters as needed.
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      Start training.
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_grpo_openpi_pi05
+
+      **ManiSkill on Kunlunxin XPU**
+
+      ManiSkill and LIBERO share the OpenPI environment from step 1. Make sure the environment is active before running the commands below.
+
+      Download the π₀.₅ ManiSkill SFT checkpoint.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-ManiSkill-25Main-SFT --local-dir ./RLinf-Pi05-ManiSkill-25Main-SFT
+
+      In ``examples/embodiment/config/maniskill_ppo_openpi_pi05.yaml``, set ``actor.model.model_path`` to the downloaded checkpoint directory.
+
+      .. include:: _kunlun_maniskill.rst
+
+      Launch PPO training.
+
+      .. code-block:: bash
+
+         rlinf train maniskill_ppo_openpi_pi05
+
+
+.. dropdown:: Advanced configuration (optional)
+
+   **OpenPI model and flow-RL parameters**
+
+   - **Action chunk vs. network horizon**: ``num_action_chunks`` / ``openpi.action_chunk`` sets the steps executed per rollout step, while ``openpi.action_horizon`` defaults to the official ``TrainConfig`` horizon for ``openpi.config_name`` (``50`` for ``pi0_libero``, ``10`` for ``pi05_libero``). Override ``openpi.action_horizon`` only when a checkpoint uses a different horizon.
+   - **π₀.₅ selector and critic placement**: Select π₀.₅ with ``openpi.config_name`` (such as ``pi05_libero``) and ``actor.model.pi05: True``. Set ``openpi.value_after_vlm: True`` for π₀.₅ PPO to attach the critic after the VLM output instead of the action expert.
+   - **Flow-RL noise method and steps**: Control denoising steps with ``num_steps`` and choose ``openpi.noise_method`` between `flow_sde <https://arxiv.org/abs/2505.05470>`__ (``noise_level: 0.5``, ``joint_logprob: False``, ``algorithm.entropy_bonus: 0.0``; see ``libero_spatial_ppo_openpi.yaml``) and `flow_noise <https://arxiv.org/abs/2505.22094>`__ (``noise_logvar_range: [0.08, 0.16]``, ``joint_logprob: True``, ``algorithm.entropy_bonus: 0.005``; see ``maniskill_ppo_openpi.yaml``).
+   - **Kernel compilation**: OpenPI compiles activation, rotary embedding, and gated residual kernels with ``torch.compile`` when ``actor.model.openpi.torch_compile`` is ``True`` and ``triton`` is installed (π₀.₅ enables it by default; backends without Triton stay eager). Disable it when Triton is installed but Inductor cannot run (such as with Isaac Sim):
+
+     .. code-block:: yaml
+
+        actor:
+          model:
+            openpi:
+              torch_compile: False
+
+   **Gradient checkpointing and FSDP sharding**
+
+   - Keep ``gradient_checkpointing: False`` in RL recipes; SFT, CFG, and online DAgger support enabling it alongside ``gradient_checkpointing_use_reentrant: False`` (see :doc:`sft_openpi`).
+   - PEFT LoRA is not supported on RLinf's PyTorch ``Pi0`` backbone; set ``actor.model.openpi.train_expert_only: True`` to freeze the VLM instead.
+   - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
+
+   **Minimum test case and OOM tuning**
+
+   ``libero_spatial_ppo_openpi_quickstart.yaml`` reduces ``env.train.rollout_epoch`` (8 → 2), ``env.train.total_num_envs`` (64 → 32), ``actor.micro_batch_size`` (128 → 64), ``actor.global_batch_size`` (2048 → 256), and ``actor.optim.lr`` (5e-6 → 1e-6), and enables offload on actor and rollout. On 4 H100 GPUs it matches the standard config at the same wall-clock time:
+
+   .. image:: https://github.com/user-attachments/assets/80d098f6-5286-4ff4-89be-547f43a4dc86
+      :alt: Minimum test case comparison
+      :width: 95%
+      :align: center
+
+   If OOM persists:
+
+   - **Rollout OOM**: Switch rendering from ``egl`` to ``osmesa``, halve ``env.train.total_num_envs`` (32 → 16) while doubling ``env.train.rollout_epoch`` (2 → 4), and set ``actor.enable_offload: True``.
+   - **Actor OOM**: Lower ``actor.micro_batch_size`` (64 → 32) while keeping ``actor.global_batch_size`` divisible by ``micro_batch_size`` × GPU count, and set ``rollout.enable_offload: True``.
+
+   **Alternative evaluation script**
+
+   For per-subtask LIBERO success rates matching upstream OpenPI, or for MetaWorld (which does not support ``env.eval.auto_reset=True``), use the standalone script in `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__.
+
+.. _openpi-batch-invariant:
+
+.. dropdown:: Align rollout and actor log-probabilities with batch-invariant kernels (optional)
+
+   Rollout and actor replay often run with different batch sizes or attention paths, which can produce different log-probabilities for the same action. Enabling ``batch_invariant_ops`` keeps a fixed forward reduction order across batch sizes for OpenPI's patch embedding, linear projections, feed-forward layers, RMSNorm variance, and attention kernels, and routes SigLIP attention through explicit memory-efficient SDPA instead of ``nn.MultiheadAttention``'s inference-only fast path.
+
+   Prerequisites:
+
+   - NVIDIA Ampere (SM80+) or newer GPU.
+   - PyTorch 2.6 or later and Triton.
+
+   **Enable batch-invariant kernels**
+
+   Set ``actor.model.openpi.batch_invariant_ops: True`` in your OpenPI training YAML (or pass ``actor.model.openpi.batch_invariant_ops=true`` on the Hydra CLI):
+
+   .. code-block:: yaml
+
+      actor:
+        model:
+          openpi:
+            batch_invariant_ops: True
+
+   Hugging Face rollout inherits the actor setting unless overridden under ``rollout.model.openpi`` (use the leading ``+`` on the CLI, such as ``+rollout.model.openpi.batch_invariant_ops=false``, because the base config omits ``rollout.model.openpi``). Omit the key or set it to ``False`` to use standard PyTorch operators.
+
+   **Covered layers and scope**
+
+   - **Batch-invariant kernels**: SigLIP image patch embedding, SigLIP encoder projections and MLPs, PaliGemma and action-expert projections, feed-forward layers, RMSNorm variance reductions, adaRMS modulation layers, action/state/time MLPs, value head, and ``flow_noise`` head run on fixed-reduction Triton kernels (FP32 linear inputs compute with TF32x3 and FP32 accumulation). SigLIP and Gemma attention use PyTorch's memory-efficient SDPA backend, while Gemma RoPE stays eager and GELU-GLU / gated residuals use dynamic-shape compilation.
+   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``), PEFT LoRA adapters (``is_lora: True``), RLT token transformers (``use_rlt: True``), and DSRL SAC heads (``task: dsrl``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True``.
+
+   **Verify parity and overhead**
+
+   - Match weights, attention backend, and forward precision between rollout and actor (see :ref:`Align rollout and actor FSDP mixed precision <openpi-rollout-precision>` for FP32 master weights with BF16 FSDP).
+   - Enable ``algorithm.recompute_logprobs: True`` in YAML (or pass ``+algorithm.recompute_logprobs=True`` on the CLI, since ``algorithm/ppo.yaml`` omits the key) and inspect ``train/actor/rollout_train_joint_logprob_gap_max`` before the first optimizer step.
+   - To fail fast on numerical drift, also set ``algorithm.max_recompute_logprob_gap`` in YAML (or ``+algorithm.max_recompute_logprob_gap=...`` on the CLI).
+   - Benchmark step time and peak GPU memory at your usual batch sizes; fixed tiles primarily add latency during small-batch rollout while actor training and peak GPU memory stay close to baseline.
+
+.. _openpi-rollout-precision:
+
+.. dropdown:: Align rollout and actor FSDP mixed precision (optional)
+
+   Training OpenPI with FP32 master weights and BF16 compute under ``hybrid_engines/openpi_fsdp`` keeps optimizer updates stable while lowering compute cost (see :doc:`../../extending/new_model_fsdp`). Without alignment, the unsharded Hugging Face rollout model stays in uniform FP32 and either hits a BF16/FP32 dtype mismatch during forward or drifts numerically from the actor. Enable ``rollout.match_actor_precision: true`` so rollout mirrors each actor FSDP1 wrapper's parameter, buffer, and input dtypes before weight sync (see :doc:`../../extending/weight_syncer`).
+
+   Prerequisites:
+
+   - Training only (unsupported when ``runner.only_eval=True`` or ``runner.task_type=embodied_eval``).
+   - Match rollout and actor model storage precision (``fp32`` below).
+   - Keep ``actor.fsdp_config.amp_autocast.enabled``, ``actor.fsdp_config.mixed_precision.cast_forward_inputs``, and ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` disabled (already ``false`` in ``hybrid_engines/openpi_fsdp``).
+   - For bucket weight sync, keep ``weight_syncer.bucket.bucket_dtype`` set to ``null`` or ``fp32``.
+
+   In configs that inherit ``base/embodied_rl``, add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` right after it. In standalone configs that list ``hybrid_engines/fsdp@actor.fsdp_config`` directly (such as ``libero_10_grpo_openpi_pi05.yaml``), replace that line in place so it stays before ``_self_`` and any Hydra override entries:
+
+   .. code-block:: yaml
+
+      defaults:
+        # ...
+        - hybrid_engines/openpi_fsdp@actor.fsdp_config
+        - _self_  # keep if present; place openpi_fsdp before _self_ and override entries
+
+      rollout:
+        match_actor_precision: true
+        model:
+          precision: fp32
+
+      actor:
+        model:
+          precision: fp32
+          openpi:
+            embed_dtype: bf16
+        fsdp_config:
+          use_orig_params: true
+          mixed_precision:
+            param_dtype: bf16
+            reduce_dtype: fp32
+            buffer_dtype: fp32
+          wrappers:
+            state_projection:        # π₀ only
+              module_names: [state_proj]
+            value_head:              # PPO only
+              module_names: [value_head]
+          mixed_precision_rules:
+            state_projection: fp32   # π₀ only
+            value_head: fp32         # PPO only
+
+   ``actor.model.openpi.embed_dtype: bf16`` keeps backbone activations in BF16 while master weights stay in FP32. ``hybrid_engines/openpi_fsdp`` already defines the ``fp32`` policy and base wrapper rules (projections, norms, and vision embeddings).
+
+   For π₀.₅, remove both ``state_projection`` entries; when ``add_value_head`` is disabled (such as GRPO), remove both ``value_head`` entries. Omit empty ``wrappers`` and ``mixed_precision_rules`` blocks if neither applies.
 
 Visualization and Results
 -------------------------
 
-**1. TensorBoard Logging**
-
-.. code:: bash
-
-   # Launch TensorBoard
-   tensorboard --logdir ./logs --port 6006
-
---------------
-
-**2. Key Metrics**
-
-Watch **``env/success_once``** for the task success rate. For every logged metric, see
-:doc:`Training metrics <../../reference/metrics>`.
-
---------------
-
-**3. Video Generation**
-
-.. code:: yaml
-
-   video_cfg:
-     save_video: True
-     info_on_video: True
-     video_base_dir: ${runner.logger.log_path}/video/train
-
---------------
-
-**4. WandB Integration**
-
-.. code:: yaml
-
-   runner:
-     task_type: embodied
-     logger:
-       log_path: "../results"
-       project_name: rlinf
-       experiment_name: "libero_10_ppo_openpi"
-       logger_backends: ["tensorboard", "wandb"] # tensorboard, wandb, swanlab
-
---------------
+Launch TensorBoard with ``tensorboard --logdir ./logs --port 6006`` and watch ``env/success_once``. Pass ``env.eval.video_cfg.save_video=True`` to record evaluation videos; see :doc:`Training metrics <../../reference/metrics>` for all logged metrics and logger backends.
 
 LIBERO Results
 ~~~~~~~~~~~~~~
 
-We trained π\ :sub:`0`\  and π\ :sub:`0.5`\  with PPO and GRPO in the LIBERO environment.
+We trained π₀ and π₀.₅ with PPO and GRPO in the LIBERO environment.
 The results achieved through RL training are shown below:
 
-.. list-table:: **π**\ :sub:`0`\  **model results on LIBERO**
+.. list-table:: **π₀ model results on LIBERO**
    :header-rows: 1
 
    * - Model
@@ -484,7 +661,7 @@ The results achieved through RL training are shown below:
      - Average
      - Δ Avg.
 
-   * - π\ :sub:`0`\ (few-shot)
+   * - π₀ (few-shot)
      - 65.3%
      - 64.4%
      - 49.8%
@@ -508,7 +685,7 @@ The results achieved through RL training are shown below:
      - **96.0%**
      - **+38.4**
 
-.. list-table:: **π**\ :sub:`0.5`\  **model results on LIBERO**
+.. list-table:: **π₀.₅ model results on LIBERO**
    :header-rows: 1
 
    * - Model
@@ -519,7 +696,7 @@ The results achieved through RL training are shown below:
      - Average
      - Δ Avg.
 
-   * - π\ :sub:`0.5`\ (few-shot)
+   * - π₀.₅ (few-shot)
      - 84.6%
      - 95.4%
      - 84.6%

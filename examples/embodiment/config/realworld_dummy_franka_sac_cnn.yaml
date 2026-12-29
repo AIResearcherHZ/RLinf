@@ -17,8 +17,21 @@ cluster:
   num_nodes: 1
   component_placement:
     actor: 0-0
-    env: 0-0
+    env:
+      node_group: franka
+      placement: 0
     rollout: 0-0
+
+  node_groups:
+    - label: franka
+      node_ranks: 0
+      hardware:
+        type: Franka
+        configs:
+          - node_rank: 0
+            disable_validate: true
+            robot_ip: 0.0.0.0
+            camera_serials: ["0123456789"]
 
 runner:
   task_type: embodied
@@ -81,9 +94,6 @@ env:
     override_cfg:
       is_dummy: True
       target_ee_pose: [0, 0, 0, 0, 0, 0]
-      # Dummy placeholders for robot and camera
-      robot_ip: 0.0.0.0
-      camera_serials: ["0123456789", ]
   
   eval:
     rollout_epoch: 1
@@ -91,13 +101,10 @@ env:
     override_cfg:
       is_dummy: True
       target_ee_pose: [0, 0, 0, 0, 0, 0]
-      # Dummy placeholders for robot and camera
-      robot_ip: 0.0.0.0
-      camera_serials: ["0123456789", ]
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
 
@@ -105,7 +112,7 @@ rollout:
   collect_prev_infos: False
 
   model:
-    model_path: "/path/to/RLinf-ResNet10-pretrained" # https://huggingface.co/RLinf/RLinf-ResNet10-pretrained
+    model_path: ${actor.model.model_path}
     precision: ${actor.model.precision}
 
   enable_torch_compile: True

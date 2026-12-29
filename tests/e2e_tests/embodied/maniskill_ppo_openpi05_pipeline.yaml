@@ -19,6 +19,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   use_training_pipeline: True
   logger:
@@ -55,7 +56,7 @@ algorithm:
   entropy_bonus: 0.005
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
-  clip_ratio_c: 3.0
+  clip_ratio_c: null
   value_clip: 0.2
   huber_delta: 10.0
 
@@ -98,7 +99,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  generation_backend: "huggingface"
+  rollout_backend: "huggingface"
   recompute_logprobs: False
   enable_offload: False
   pipeline_stage_num: 1
@@ -128,6 +129,7 @@ actor:
     add_value_head: True
     # openpi specific parameters
     openpi:
+      task: rl
       config_name: "pi05_maniskill"
       num_images_in_input: 1
       noise_level: 0.5
@@ -156,7 +158,7 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"   
-    gradient_checkpointing: False # for openpi, gradient checkpointing is not supported, please do not change this value
+    gradient_checkpointing: False
     mixed_precision:
       param_dtype: ${actor.model.precision}
       reduce_dtype: ${actor.model.precision}

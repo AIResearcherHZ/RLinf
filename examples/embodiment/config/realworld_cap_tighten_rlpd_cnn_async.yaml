@@ -107,7 +107,7 @@ env:
   train:
     ignore_terminations: False
     total_num_envs: 1
-    use_spacemouse: True
+    teleop: spacemouse
     keyboard_reward_wrapper: single_stage # options: "single_stage", "multi_stage"
     no_gripper: False
     max_steps_per_rollout_epoch: 200
@@ -124,7 +124,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  backend: "huggingface"
+  rollout_backend: "huggingface"
   enable_offload: False
   pipeline_stage_num: 1
 
@@ -132,8 +132,8 @@ rollout:
   collect_prev_infos: False
 
   model:
+    model_path: ${actor.model.model_path}
     action_dim: 7
-    model_path: "/path/to/RLinf-ResNet10-pretrained" # https://huggingface.co/RLinf/RLinf-ResNet10-pretrained
     precision: ${actor.model.precision}
     num_q_heads: 10
 

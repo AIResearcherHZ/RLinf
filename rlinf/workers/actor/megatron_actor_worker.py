@@ -13,22 +13,25 @@
 # limitations under the License.
 
 import copy
+from typing import Any, Optional
 
 import torch
 import torch.distributed
 from megatron.core import parallel_state
 from megatron.training.training import unwrap_model
-from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
 from torch.multiprocessing.reductions import reduce_tensor
 
 from rlinf.algorithms.registry import policy_loss
-from rlinf.algorithms.utils import kl_penalty
+from rlinf.algorithms.utils import (
+    build_policy_loss_kwargs,
+    kl_penalty,
+    resolve_clip_ratio_c,
+)
 from rlinf.utils.distributed import (
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
 )
-from rlinf.utils.metric_utils import CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     PlacementMode,
@@ -36,9 +39,12 @@ from rlinf.utils.placement import (
 )
 from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
 from rlinf.utils.resharding.reshard_config import ReshardConfig
-from rlinf.utils.utils import retrieve_model_state_dict_in_cpu
+from rlinf.utils.utils import MicrobatchLossContext, retrieve_model_state_dict_in_cpu
 from rlinf.workers.megatron_worker import MegatronWorker
-from rlinf.workers.rollout.utils import RankMapper
+from rlinf.workers.rollout.utils import (
+    RankMapper,
+    instance_ids_to_entry_process_ranks,
+)
 
 try:
     from params_resharding import nccl_group_recreate
@@ -49,6 +55,13 @@ except ImportError:
 
 
 class MegatronActor(MegatronWorker):
+    """Megatron-backed actor worker for distributed policy training.
+
+    Owns the Megatron policy model, optimizer, and optional reference weights.
+    Computes logprobs, advantages, and policy updates for reasoning and agentic
+    RL runs, and reshard-syncs updated weights to rollout workers.
+    """
+
     def __init__(
         self, cfg: DictConfig, placement: ModelParallelComponentPlacement, role="actor"
     ):
@@ -59,10 +72,9 @@ class MegatronActor(MegatronWorker):
         """
         super().__init__(cfg, placement, role)
 
-        self.dst_tp_rank = self._rank % placement.rollout_tp_size
-        assert placement.rollout_tp_size <= placement.actor_tp_size, (
-            f" rollout tensor parallel size {placement.rollout_tp_size} must be less than or equal to actor tensor parallel size {placement.actor_tp_size}."
-        )
+        # The sharding coordinates dst_tp_rank / dst_ep_rank are derived in
+        # _setup_rollout_weight_dst_ranks, not here: they follow the target
+        # rollout rank, which the rank map only knows later.
 
         # Algo configurations
         self.calculate_entropy = self.cfg.algorithm.calculate_entropy
@@ -81,7 +93,9 @@ class MegatronActor(MegatronWorker):
             else clip_ratio
         )
 
-        self.clip_ratio_c = self.cfg.algorithm.clip_ratio_c
+        self.clip_ratio_c = resolve_clip_ratio_c(
+            self.cfg.algorithm.get("clip_ratio_c", None)
+        )
 
         self.ref_policy_state_dict = None
 
@@ -98,20 +112,33 @@ class MegatronActor(MegatronWorker):
             self.offload_model_buffer = {}
 
         self.rollout_weights_reshard = None
-        _rollout_ep_size = (
-            self.cfg.rollout.tensor_parallel_size
-            if self.cfg.rollout.get("sglang", {}).get("enable_ep_moe", False)
-            else 1
-        )
+        _rollout_tp = self.cfg.rollout.tensor_parallel_size
+        _sglang = self.cfg.rollout.get("sglang", {})
+        # Shared with _setup_rollout_weight_dst_ranks so the two cannot
+        # diverge, e.g. when ep_size is set without enable_ep_moe.
+        _rollout_attn_tp = self.component_placement.rollout_attn_tp_size
+        _rollout_ep = self.component_placement.rollout_ep_size
+        _rollout_moe_dense_tp = _sglang.get("moe_dense_tp_size", None)
+        # An independent SGLang head uses engine TP or attention TP.
+        # The model gather hook supplies the layout for a tied head.
+        _enable_dp_lm_head = _sglang.get("enable_dp_lm_head", False)
+        _rollout_lm_head_tp = _rollout_attn_tp if _enable_dp_lm_head else _rollout_tp
+        model_config = self.reshard_model_config
         rollout_reshard_config = ReshardConfig(
             model_type=self.cfg.rollout.model.model_type,
-            model_config=self.transformer_config,
-            reshard_tp_size=self.cfg.rollout.tensor_parallel_size,
+            model_config=model_config,
+            vision_config=getattr(model_config, "vision_config", None),
+            mm_enable_dp_encoder=_sglang.get("mm_enable_dp_encoder", False),
+            reshard_tp_size=_rollout_attn_tp,
             reshard_pp_size=self.cfg.rollout.pipeline_parallel_size,
             mg_ep_size=self.role_cfg.model.expert_model_parallel_size,
             mg_tpe_size=self.role_cfg.model.expert_tensor_parallel_size,
             moe_grouped_gemm=self.role_cfg.model.get("moe_grouped_gemm", None),
-            rollout_ep_size=_rollout_ep_size,
+            rollout_ep_size=_rollout_ep,
+            rollout_moe_dense_tp_size=_rollout_moe_dense_tp,
+            rollout_full_tp_size=_rollout_tp,
+            rollout_lm_head_tp_size=_rollout_lm_head_tp,
+            enable_dp_attention=_sglang.get("enable_dp_attention", False),
         )
         self.rollout_weights_reshard = MegatronCoreWeightReshard(rollout_reshard_config)
         self._setup_rollout_weight_dst_ranks()
@@ -119,7 +146,52 @@ class MegatronActor(MegatronWorker):
     def process_inference_output(self, rollout_result, infer_out):
         rollout_result.recomputed_logprobs = infer_out
 
-    def get_forward_step_func(self):
+    def _apply_early_stop_imp_ratio(
+        self,
+        loss: torch.Tensor,
+        metrics_data: dict[str, Any],
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero out the microbatch loss if the DP token-weighted ratio exceeds threshold."""
+        threshold = self.cfg.algorithm.get("early_stop_imp_ratio", None)
+        if threshold is None:
+            return loss
+        ratio = metrics_data.get("actor/ratio")
+        if ratio is None:
+            raise ValueError(
+                "algorithm.early_stop_imp_ratio requires "
+                f"algorithm.loss_type={self.cfg.algorithm.loss_type!r} to "
+                "return 'actor/ratio' in metrics_data."
+            )
+        dp_group = parallel_state.get_data_parallel_group()
+        token_weight = mask.bool().sum().to(device=ratio.device, dtype=torch.float32)
+        weighted_ratio = torch.where(
+            token_weight > 0.0,
+            ratio.detach().float() * token_weight,
+            token_weight.new_zeros(()),
+        )
+        stats = torch.stack([weighted_ratio, token_weight])
+        if torch.distributed.get_backend(dp_group) == "gloo":
+            stats = stats.cpu()
+        torch.distributed.all_reduce(
+            stats,
+            torch.distributed.ReduceOp.SUM,
+            group=dp_group,
+        )
+        imp_ratio = torch.where(
+            stats[1] > 0.0,
+            stats[0] / stats[1].clamp_min(1.0),
+            stats.new_zeros(()),
+        )
+        if imp_ratio > threshold:
+            self.log_warning(
+                f"Current importance ratio {imp_ratio.item():.4f} is larger "
+                f"than early stop threshold {threshold}. Abandon this microbatch."
+            )
+            loss = loss * 0.0
+        return loss
+
+    def get_forward_step_func(self, loss_ctx: Optional[MicrobatchLossContext] = None):
         """Acquire the forward step function for the model."""
 
         def forward_output_and_loss_func(dataloader_iter, model):
@@ -166,6 +238,11 @@ class MegatronActor(MegatronWorker):
 
             logits_processor_args = {"label": label, "label_mask": label_mask}
 
+            train_mtp = self.return_loss and self.trains_mtp
+            mtp_mask = None
+            if train_mtp:
+                mtp_mask = torch.zeros_like(attention_mask)
+                mtp_mask[:, :-1] = batch["response_mask"][:, 1:]
             output = self.custom_forward(
                 model,
                 input_ids,
@@ -174,8 +251,14 @@ class MegatronActor(MegatronWorker):
                 sequence_parallel=self.transformer_config.sequence_parallel,
                 logits_processor=logits_processor,
                 logits_processor_args=logits_processor_args,
+                mtp_labels=label if train_mtp else None,
+                mtp_loss_mask=mtp_mask,
                 temperature=self.cfg.algorithm.sampling_params.temperature,
                 padding_seqlen=padding_seqlen,
+                lm_head_chunk_size=self.lm_head_chunk_size,
+                calculate_entropy=(
+                    self.calculate_entropy if self.lm_head_chunk_size else False
+                ),
             )
 
             if not self.return_loss:
@@ -207,104 +290,62 @@ class MegatronActor(MegatronWorker):
 
                 if self.cfg.algorithm.get("importance_sampling_fix", False):
                     if (
-                        "rollout_logprobs" not in batch
-                        or "recomputed_logprobs" not in batch
+                        batch.get("rollout_logprobs") is None
+                        or batch.get("recomputed_logprobs") is None
                     ):
                         raise ValueError(
                             "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
                         )
-                    rollout_logprobs = batch["rollout_logprobs"]
-                    recomputed_logprobs = batch["recomputed_logprobs"]
-                    advantages = advantages * torch.clamp(
-                        (recomputed_logprobs - rollout_logprobs).exp(),
-                        max=self.cfg.algorithm.importance_sampling_clip,
-                    )
 
                 mask = batch["response_mask"][:, -response_len:]
+                loss_agg_func = (
+                    loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
+                )
 
                 loss, metrics_data = policy_loss(
-                    task_type=self.cfg.runner.task_type,
-                    loss_type=self.cfg.algorithm.loss_type,
-                    loss_agg_func=self.loss_agg_func,
-                    logprobs=curr_logprobs,
-                    old_logprobs=old_logprobs,
-                    advantages=advantages,
-                    clip_ratio_c=self.clip_ratio_c,
-                    clip_ratio_low=self.clip_ratio_low,
-                    clip_ratio_high=self.clip_ratio_high,
-                    loss_mask=mask,
-                    clip_log_ratio_min=self.cfg.algorithm.get(
-                        "clip_log_ratio_min", None
-                    ),
-                    clip_log_ratio_max=self.cfg.algorithm.get(
-                        "clip_log_ratio_max", None
-                    ),
-                    fast_path_zero_loss_mask=True,
+                    **build_policy_loss_kwargs(
+                        task_type=self.cfg.runner.task_type,
+                        algorithm_cfg=self.cfg.algorithm,
+                        loss_agg_func=loss_agg_func,
+                        logprobs=curr_logprobs,
+                        old_logprobs=old_logprobs,
+                        advantages=advantages,
+                        loss_mask=mask,
+                        clip_ratio_low=self.clip_ratio_low,
+                        clip_ratio_high=self.clip_ratio_high,
+                        clip_ratio_c=self.clip_ratio_c,
+                        ref_logprobs=ref_logprobs,
+                        rollout_logprobs=batch.get("rollout_logprobs"),
+                    )
                 )
 
                 entropy_loss = torch.zeros(1, device=loss.device)
                 if self.calculate_entropy:
                     entropy = output["entropy"][:, -response_len - 1 : -1].contiguous()
-                    entropy_loss = self.loss_agg_func(entropy, mask=mask)
+                    entropy_loss = loss_agg_func(entropy, mask)
                     if self.calculate_entropy_loss:
                         loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-                kl_loss = torch.tensor(0.0, device=torch.cuda.current_device())
+                kl_loss = torch.tensor(0.0, device=loss.device)
                 if self.kl_beta > 0 and ref_logprobs is not None:
                     kld = kl_penalty(curr_logprobs, ref_logprobs, self.kl_penalty_type)
-                    kl_loss = self.loss_agg_func(kld, mask)
+                    kl_loss = loss_agg_func(kld, mask)
                     loss = loss + kl_loss * self.kl_beta
 
-                # Logging and early stopping according to KL (logp vs ref) or importance ratio (new logp vs old logp).
-                _imp: torch.Tensor = metrics_data["actor/ratio"].clone()
-                torch.distributed.all_reduce(
-                    _imp,
-                    torch.distributed.ReduceOp.AVG,
-                    group=parallel_state.get_data_parallel_group(),
-                )
+                loss = self._apply_early_stop_imp_ratio(loss, metrics_data, mask)
 
-                # Early stopping.
-                if (
-                    self.cfg.algorithm.early_stop_imp_ratio is not None
-                    and _imp > self.cfg.algorithm.early_stop_imp_ratio
-                ):
-                    self.log_warning(
-                        f"Current importance ratio {_imp.item():.4f} is larger "
-                        f"than early stop threshold {self.cfg.algorithm.early_stop_imp_ratio}. Abandon this microbatch."
-                    )
-                    loss = loss * 0.0
-
-                if self.cfg.algorithm.use_valid_token_scale:
-                    loss_scale = (
-                        mask.sum()
-                        / self.global_valid_token
-                        * parallel_state.get_data_parallel_world_size()
-                        * self.num_microbatches
-                    )
-                    loss *= loss_scale.item()
-
-                # add to log
                 metrics_data.update(
                     {
-                        "actor/final_loss": loss.detach(),
                         "actor/entropy_loss": entropy_loss.detach(),
                         "actor/kl_loss": kl_loss.detach(),
                     }
                 )
+                loss = self._apply_microbatch_loss_scale(
+                    loss, metrics_data, mask, loss_ctx
+                )
+                metrics_data["actor/final_loss"] = loss.detach()
 
-                for k, v in metrics_data.items():
-                    if v is None:
-                        continue
-                    if k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
-                        v = v.detach().clone()
-                        torch.distributed.all_reduce(
-                            v,
-                            op=torch.distributed.ReduceOp.SUM,
-                            group=parallel_state.get_data_parallel_group(),
-                        )
-                        metrics_data[k] = v
-                    else:
-                        metrics_data[k] = average_losses_across_data_parallel_group([v])
+                self._reduce_microbatch_metrics(metrics_data, mask, loss_ctx)
 
                 return loss, metrics_data
 
@@ -312,20 +353,100 @@ class MegatronActor(MegatronWorker):
 
         return forward_output_and_loss_func
 
-    def _get_rollout_model_state_dict(self, bucket_weight):
-        """Get the state dictionary of the model for rollout."""
-        return self.rollout_weights_reshard.gather_and_reshard_model(
-            bucket_weight, self.dst_tp_rank
-        )
-
     def _setup_rollout_weight_dst_ranks(self):
-        """Setup destination ranks for token and weight communication."""
+        """Setup destination ranks for token and weight communication.
+
+        Two independent coordinate systems:
+        - transmission (entry_process_rank, rank_in_engine): where to send.
+          From RankMapper, with the model-instance id converted into the
+          instance's entry process rank - scheduler child
+          workers register under [entry process rank, tp_rank]. Colocate
+          returns a tuple (single target); disaggregate returns a list of
+          tuples (multiple targets).
+        - sharding (dst_tp_rank, dst_ep_rank, ...): how to slice the weight.
+          Scalar in colocate, list (per-target) in disaggregate.
+        """
         rank_map = RankMapper.get_actor_rank_to_rollout_rank_map(
             self.component_placement
         )
-        self._weight_dst_rank_in_rollout = rank_map[self._rank]
+        self._weight_dst_rank_in_rollout = instance_ids_to_entry_process_ranks(
+            rank_map[self._rank], self.component_placement
+        )
+        placement = self.component_placement
+        enable_dp_lm_head = self.cfg.rollout.get("sglang", {}).get(
+            "enable_dp_lm_head", False
+        )
+
+        if self.rollout_sync_mode == RolloutSyncMode.COLLOCATED:
+            # Single target: (engine_id, rank_in_engine) tuple.
+            _, rank_in_engine = self._weight_dst_rank_in_rollout
+            self.num_weight_targets = 1
+            self.dst_tp_rank = rank_in_engine % placement.rollout_attn_tp_size
+            self.dst_ep_rank = (
+                rank_in_engine % placement.rollout_ep_size
+                if placement.rollout_ep_size > 1
+                else None
+            )
+            self.dst_lm_head_rank = (
+                rank_in_engine if not enable_dp_lm_head else self.dst_tp_rank
+            )
+            self.dst_shared_rank = rank_in_engine
+        else:
+            # Multiple targets: list of (engine_id, rank_in_engine) tuples.
+            rank_in_engine_list = [rank for _, rank in self._weight_dst_rank_in_rollout]
+            self.num_weight_targets = len(rank_in_engine_list)
+            self.dst_tp_rank = [
+                rank % placement.rollout_attn_tp_size for rank in rank_in_engine_list
+            ]
+            self.dst_ep_rank = [
+                (
+                    rank % placement.rollout_ep_size
+                    if placement.rollout_ep_size > 1
+                    else None
+                )
+                for rank in rank_in_engine_list
+            ]
+            self.dst_lm_head_rank = [
+                (rank if not enable_dp_lm_head else tp_rank)
+                for rank, tp_rank in zip(rank_in_engine_list, self.dst_tp_rank)
+            ]
+            self.dst_shared_rank = list(rank_in_engine_list)
+
         self.log_info(
-            f"Actor rank {self._rank} will send weights to {self._weight_dst_rank_in_rollout}"
+            f"Actor rank {self._rank} will send weights to "
+            f"{self._weight_dst_rank_in_rollout} "
+            f"(dst_tp_rank={self.dst_tp_rank}, dst_ep_rank={self.dst_ep_rank}, "
+            f"dst_lm_head_rank={self.dst_lm_head_rank}, "
+            f"dst_shared_rank={self.dst_shared_rank})"
+        )
+
+        # When the only target wants exactly this rank's TP shard, the gather
+        # can clone matching local shards; model hooks handle independent grids.
+        # The decision must be unanimous, or ranks disagree about collectives.
+        # A single no vote sends the TP group through the full gather.
+        # dst_tp_rank is a scalar when collocated, a list when disaggregated,
+        # and an empty list for an actor rank that has no target.
+        if isinstance(self.dst_tp_rank, list):
+            dst_tp_rank_scalar = self.dst_tp_rank[0] if self.dst_tp_rank else None
+        else:
+            dst_tp_rank_scalar = self.dst_tp_rank
+        local_ok = (
+            not self.rollout_weights_reshard.config.enable_dp_attention
+            and self.num_weight_targets == 1
+            and self.rollout_weights_reshard.config.reshard_tp_size
+            == parallel_state.get_tensor_model_parallel_world_size()
+            and dst_tp_rank_scalar == parallel_state.get_tensor_model_parallel_rank()
+        )
+        tp_gather_is_identity = torch.tensor(
+            [1 if local_ok else 0], device=torch.cuda.current_device()
+        )
+        torch.distributed.all_reduce(
+            tp_gather_is_identity,
+            op=torch.distributed.ReduceOp.MIN,
+            group=parallel_state.get_tensor_model_parallel_group(),
+        )
+        self.rollout_weights_reshard.set_tp_gather_is_identity(
+            bool(tp_gather_is_identity.item())
         )
 
     def divide_model_to_bucket(self):
@@ -342,6 +463,10 @@ class MegatronActor(MegatronWorker):
             nccl_group_recreate()
         if not self.is_running:
             return
+        assert hasattr(self, "num_weight_targets"), (
+            "num_weight_targets missing — sync_model_to_rollout requires "
+            "init_worker_customize() to have run _setup_rollout_weight_dst_ranks()"
+        )
 
         # ensure weights are on GPU before reshard
         with self.device_lock:
@@ -361,21 +486,36 @@ class MegatronActor(MegatronWorker):
         self.model_state_offload_optimizer_and_grad()
 
         # send bucket size
-        if len(self._weight_dst_rank_in_rollout) > 0:
+        # Bucket-outer, target-inner: gather once per bucket, then narrow
+        # locally per target. The sent buffers hold views into full_sd, so
+        # prev_full_sd keeps it alive until the next bucket's wait.
+        send_handles = []
+        prev_full_sd = None
+        for bucket_idx, bucket_weight in enumerate(model_bucket_list):
+            for send_handle in send_handles:
+                send_handle.wait()
             send_handles = []
-            for bucket_idx, bucket_weight in enumerate(model_bucket_list):
-                buffer = self._get_rollout_model_state_dict(bucket_weight)
+            prev_full_sd = None
+
+            # Every rank enters the gather: its collectives run on the TP / EP /
+            # PP groups, which a rank with no rollout target still belongs to.
+            # Only the narrow and the send depend on having a target.
+            full_sd = self.rollout_weights_reshard.gather_full_model(bucket_weight)
+            if self.num_weight_targets > 0:
                 if self.rollout_sync_mode == RolloutSyncMode.COLLOCATED:
+                    buffer = self.rollout_weights_reshard.narrow_to_target(
+                        full_sd,
+                        self.dst_tp_rank,
+                        self.dst_ep_rank,
+                        dst_lm_head_rank=self.dst_lm_head_rank,
+                        dst_shared_rank=self.dst_shared_rank,
+                    )
                     buffer = {k: reduce_tensor(v) for k, v in buffer.items()}
-                if bucket_idx == 0:
-                    # add the bucket_length message in bucket 0
-                    buffer["bucket_length"] = len(model_bucket_list)
-
-                for send_handle in send_handles:
-                    send_handle.wait()
-                send_handles = []
-
-                if self.rollout_sync_mode == RolloutSyncMode.COLLOCATED:
+                    if bucket_idx == 0:
+                        buffer["bucket_length"] = torch.tensor(
+                            [len(model_bucket_list)],
+                            device=torch.cuda.current_device(),
+                        )
                     send_handle = self.send(
                         buffer,
                         self.rollout_group_name,
@@ -383,19 +523,42 @@ class MegatronActor(MegatronWorker):
                         async_op=True,
                     )
                     send_handles.append(send_handle)
+                    del buffer
                 else:
-                    for weight_dst_rank in self._weight_dst_rank_in_rollout:
+                    # Disaggregate: narrow and send per target.
+                    for target_idx in range(self.num_weight_targets):
+                        buffer = self.rollout_weights_reshard.narrow_to_target(
+                            full_sd,
+                            self.dst_tp_rank[target_idx],
+                            self.dst_ep_rank[target_idx],
+                            dst_lm_head_rank=self.dst_lm_head_rank[target_idx],
+                            dst_shared_rank=self.dst_shared_rank[target_idx],
+                        )
+                        if bucket_idx == 0:
+                            buffer["bucket_length"] = torch.tensor(
+                                [len(model_bucket_list)],
+                                device=torch.cuda.current_device(),
+                            )
                         send_handle = self.send(
                             buffer,
                             self.rollout_group_name,
-                            weight_dst_rank,
+                            self._weight_dst_rank_in_rollout[target_idx],
                             async_op=True,
                         )
                         send_handles.append(send_handle)
-                del buffer
+                        del buffer
+                # Keeping one bucket's full_sd alive into the next bucket
+                # overlaps communication with the next gather, at a peak of
+                # two full_sd that bucket_capacity budgets for. A rank with
+                # no target has no send to anchor, so it skips this anchor
+                # and the del below frees its bucket right away.
+                prev_full_sd = full_sd
+            del full_sd
 
-            for send_handle in send_handles:
-                send_handle.wait()
+        for send_handle in send_handles:
+            send_handle.wait()
+        # Release the last bucket's full_sd, now that its sends are done.
+        del send_handles, prev_full_sd
 
         if (
             self.placement_mode == PlacementMode.COLLOCATED

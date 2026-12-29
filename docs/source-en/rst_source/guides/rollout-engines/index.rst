@@ -1,28 +1,46 @@
-Rollout Engines
-===============
+Rollout Backends
+================
 
-Use these guides to bring up the inference engines RLinf rollouts talk to over
-HTTP — server-side processes you launch alongside (or independently of) your
-training run, plus the client used to call them.
+Pick these guides when selecting or tuning a rollout engine: switching SGLang and vLLM versions, running a standalone SGLang router/server, calling inference over HTTP, or accelerating embodied VLA rollouts with PhyAI and ApxInf.
 
-.. list-table::
-   :header-rows: 1
-   :widths: 32 68
+.. grid:: 1 2 3 3
+   :gutter: 2
 
-   * - Guide
-     - What you get
-   * - :doc:`SGLang Server & Router <../sglang_server>`
-     - Launch an sglang HTTP server group and an sglang router, with a single
-       OpenAI-compatible endpoint for ``/generate`` and ``/v1/chat/completions``.
-   * - :doc:`Calling SGLang with InferenceHTTPClient <../inference_http_client>`
-     - Send sync and async ``/generate`` / ``/v1/chat/completions`` requests to
-       a router (or a single server) from your own code.
-   * - :doc:`SGLang Version Switching <../version>`
-     - Switch between SGLang versions for the rollout engine.
+   .. grid-item-card:: SGLang & vLLM Versions
+      :link: ../version
+      :link-type: doc
+
+      Select compatible SGLang, vLLM, and PyTorch versions for your environment.
+
+   .. grid-item-card:: SGLang Server & Routing
+      :link: ../sglang_server
+      :link-type: doc
+
+      Serve LLMs and embodied policies through RLinf's SGLang server and router.
+
+   .. grid-item-card:: Inference HTTP Client
+      :link: ../inference_http_client
+      :link-type: doc
+
+      Send asynchronous rollout requests to external or remote inference servers.
+
+   .. grid-item-card:: PhyAI Rollout Backend
+      :link: phyai
+      :link-type: doc
+
+      Accelerate π₀.₅ policy inference on LIBERO with PhyAI for PPO training or standalone HTTP evaluation.
+
+   .. grid-item-card:: ApxInf Rollout Backend
+      :link: ../apxinf
+      :link-type: doc
+
+      Run in-process Rust/CUDA rollouts for OpenPI π₀.₅ evaluation on LIBERO.
 
 .. toctree::
    :hidden:
 
-   SGLang Server & Router <../sglang_server>
-   InferenceHTTPClient <../inference_http_client>
-   SGLang Version Switching <../version>
+   SGLang & vLLM Versions <../version>
+   SGLang Server & Routing <../sglang_server>
+   Inference HTTP Client <../inference_http_client>
+   PhyAI Rollout Backend <phyai>
+   ApxInf Rollout Backend <../apxinf>

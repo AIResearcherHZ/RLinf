@@ -1,126 +1,161 @@
 具身模型
 ========
 
-本类示例以 **模型或策略类** 为主线，展示如何在 RLinf 中接入特定模型家族 —— 包括 checkpoint 加载、processor / config 接线、动作头实现、轻量级 MLP 策略，以及不依赖具体基准的一份强化学习微调参考配方。
+按模型或 policy 类型查找安装、checkpoint 和强化学习训练流程。若从基准出发选择示例，请参阅 :doc:`simulators_index`。
 
-如果你的出发点是 "我想训练或微调模型 *X*"，这里是合适的入口。若以基准为主线请参考 :doc:`simulators_index`\ 。
+.. _model-hardware-support:
 
-.. raw:: html
+硬件支持
+--------
 
-   <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; align-items: flex-start; justify-items: center; max-width: 980px; margin: 0 auto;">
+模型示例默认使用 NVIDIA CUDA。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA、壁仞 SUPA 和天数智芯 CoreX 也支持下列模型与环境组合。点击模型或硬件链接查看训练示例及已提供的硬件配置说明。非 CUDA 后端上，ManiSkill 用 CPU 运行 PhysX，渲染后端单独配置。
 
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/mlp.html" style="display: block;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/3_layer_mlp.jpg"
-            style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/mlp.html" style="text-decoration: underline; color: blue;">
-           <b>MLP 策略强化学习</b>
-         </a><br>
-         使用 PPO、SAC 或 GRPO 在多种仿真环境中训练轻量级 MLP 策略
-       </p>
-     </div>
+.. list-table::
+   :header-rows: 1
+   :widths: 22 38 40
 
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/pi0.html" style="display: block;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg"
-            style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/pi0.html" style="text-decoration: underline; color: blue;">
-           <b>π₀和π₀.₅模型强化学习训练</b>
-         </a><br>
-         在π₀和π₀.₅上实现强化学习的效果跃升
-       </p>
-     </div>
+   * - 模型
+     - 硬件
+     - 环境与范围
+   * - :doc:`DreamZero <embodied/sft_dreamzero>`
+     - :ref:`华为昇腾 CANN <sft-dreamzero-hardware>`
+     - SFT（LeRobot 数据集）
+   * - :doc:`GR00T N1.5 / N1.7 <embodied/gr00t>`
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <gr00t-hardware>` · Intel XPU · :ref:`昆仑芯 XPU <gr00t-hardware>`
+     - N1.5：LIBERO · ManiSkill（全部五种后端）· N1.7：LIBERO · ManiSkill（Intel XPU、昆仑芯）。ManiSkill 需要带有 ``maniskill_widowx`` head 的 checkpoint。
+   * - :doc:`LingbotVLA 1.0 <embodied/lingbotvla>`
+     - :ref:`AMD ROCm <robotwin-hardware>`
+     - :ref:`RoboTwin <robotwin-hardware>`
+   * - :doc:`OpenPI <embodied/openpi_index>`
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>` · Intel XPU · :ref:`昆仑芯 XPU <pi0-hardware>` · 沐曦 MACA · 壁仞 SUPA · :ref:`天数智芯 CoreX <sft-openpi-hardware>`
+     - LIBERO（AMD、昇腾、MUSA、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、Intel、昆仑芯）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA、天数智芯 CoreX）
+   * - :doc:`OpenVLA <embodied/maniskill>`
+     - AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 昆仑芯 XPU · 沐曦 MACA
+     - ManiSkill
+   * - :doc:`OpenVLA-OFT <embodied/openvla_oft>`
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <openvla-oft-hardware>` · :ref:`昆仑芯 XPU <openvla-oft-hardware>`
+     - LIBERO · ManiSkill（AMD、昇腾、MUSA、昆仑芯）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :ref:`Wan 世界模型 <wan-hardware>`\ （昇腾、MUSA、ROCm、昆仑芯）
+   * - :doc:`StarVLA (QwenOFT) <embodied/starvla>`
+     - :ref:`华为昇腾 CANN <starvla-hardware>`
+     - LIBERO
 
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/gr00t.html" style="display: block;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/gr00t.png"
-            style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/gr00t.html" style="text-decoration: underline; color: blue;">
-           <b>GR00T模型强化学习训练</b>
-         </a><br>
-         支持GR00T-N1.5，N1.6与N1.7强化学习微调
-       </p>
-     </div>
+模型示例
+--------
 
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/dexbotic.html" style="display: block;"><img src="https://raw.githubusercontent.com/dexmal/dexbotic/main/resources/intro.png"
-            style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/dexbotic.html" style="text-decoration: underline; color: blue;">
-           <b>基于 Dexbotic 模型的强化学习训练</b>
-         </a><br>
-         Dexbotic（基于 π₀.₅）+ LIBERO + PPO 训练
-       </p>
-     </div>
+选择模型页面，查看完整流程及其支持的环境。
 
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/starvla.html" style="display: block;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/starvla.png"
-            style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/starvla.html" style="text-decoration: underline; color: blue;">
-           <b>StarVLA 模型强化学习训练</b>
-         </a><br>
-         StarVLA + LIBERO + GRPO 具身强化学习训练
-       </p>
-     </div>
+.. grid:: 1 2 3 3
+   :gutter: 3
 
-     <!-- TODO: swap for a 3:2 pic/molmoact2.png in RLinf/misc once available. -->
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/molmoact2.html" style="display: block;"><img src="https://raw.githubusercontent.com/allenai/molmoact2/main/assets/MolmoAct2.svg"
-            style="width: 100%; height: 200px; object-fit: contain; background: #ffffff; padding: 24px; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/molmoact2.html" style="text-decoration: underline; color: blue;">
-           <b>MolmoAct2 模型评测</b>
-         </a><br>
-         在 LIBERO 上评测官方 MolmoAct2-LIBERO checkpoint
-       </p>
-     </div>
+   .. grid-item-card:: ABot-M0
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/ABot-M0.png
+      :img-alt: ABot-M0 模型
+      :link: embodied/abot_m0
+      :link-type: doc
 
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/lingbotvla.html" style="display: block;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/lingbotvla.png"
-            style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/lingbotvla.html" style="text-decoration: underline; color: blue;">
-           <b>基于 Lingbot-VLA 模型的强化学习</b>
-         </a><br>
-         支持 Lingbot-VLA + RoboTwin + GRPO 训练
-       </p>
-     </div>
+      在标准 LIBERO 和 LIBERO-Plus 上用 PPO 微调 ABot-M0。
 
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/evo1.html" style="display: block;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/evo1.png"
-            style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/evo1.html" style="text-decoration: underline; color: blue;">
-           <b>Evo-1 模型强化学习训练</b>
-         </a><br>
-         使用 Evo-1 视觉语言动作模型进行具身强化学习训练
-       </p>
-     </div>
+   .. grid-item-card:: Dexbotic
+      :img-top: https://raw.githubusercontent.com/dexmal/dexbotic/main/resources/intro.png
+      :img-alt: Dexbotic 模型
+      :link: embodied/dexbotic
+      :link-type: doc
 
-     <div style="flex: 1 1 30%; max-width: 300px; text-align: center;">
-       <a href="embodied/abot_m0.html" style="display: block;"><img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/ABot-M0.png"
-            style="width: 100%; height: 200px; object-fit: cover; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.15);" /></a>
-       <p style="margin-top: 8px; font-size: 14px; line-height: 1.4;">
-         <a href="embodied/abot_m0.html" style="text-decoration: underline; color: blue;">
-           <b>ABot-M0 模型强化学习训练</b>
-         </a><br>
-         ABot-M0 原生集成与 LIBERO-plus PPO 训练
-       </p>
-     </div>
+      在 LIBERO 上用 PPO 训练基于 π₀.₅ 的 Dexbotic policy。
 
-   </div>
+   .. grid-item-card:: Evo-1
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/evo1.png
+      :img-alt: Evo-1 模型
+      :link: embodied/evo1
+      :link-type: doc
+
+      用具身强化学习训练 Evo-1 视觉-语言-动作模型。
+
+   .. grid-item-card:: GR00T
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/gr00t.png
+      :img-alt: NVIDIA GR00T 模型
+      :link: embodied/gr00t
+      :link-type: doc
+
+      在 LIBERO、ManiSkill 和 IsaacLab 上用 PPO 微调 GR00T N1.5、N1.6 和 N1.7。
+
+   .. grid-item-card:: LingbotVLA
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/lingbotvla.png
+      :img-alt: LingbotVLA 模型
+      :link: embodied/lingbotvla_index
+      :link-type: doc
+
+      在 RoboTwin 操作任务上训练 LingbotVLA 1.0（GRPO）与 2.0（PPO、GRPO）。
+
+   .. grid-item-card:: MLP Policy
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/3_layer_mlp.jpg
+      :img-alt: MLP policy 网络
+      :link: embodied/mlp
+      :link-type: doc
+
+      在多种仿真环境中用 PPO、SAC 或 GRPO 训练轻量级 MLP policy。
+
+   .. grid-item-card:: MolmoAct2（仅评测）
+      :img-top: https://raw.githubusercontent.com/allenai/molmoact2/main/assets/MolmoAct2.svg
+      :img-alt: MolmoAct2 标识
+      :link: embodied/molmoact2
+      :link-type: doc
+
+      在 LIBERO 套件上评测官方 MolmoAct2-LIBERO checkpoint。
+
+   .. grid-item-card:: OpenPI
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
+      :img-alt: OpenPI 模型
+      :link: embodied/openpi_index
+      :link-type: doc
+
+      在 LIBERO、ManiSkill、BEHAVIOR-1K、RoboTwin、CALVIN、MetaWorld 与真机上对 π₀ 和 π₀.₅ 做全量 SFT、强化学习（PPO / GRPO）及视觉短期记忆训练。
+
+   .. grid-item-card:: OpenVLA-OFT
+      :img-top: https://openvla-oft.github.io/static/images/libero_task_performance_results.png
+      :img-alt: OpenVLA-OFT 结果
+      :link: embodied/openvla_oft
+      :link-type: doc
+
+      在 NVIDIA CUDA、AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA 和昆仑芯 XPU 上训练 OpenVLA-OFT。
+
+   .. grid-item-card:: π₀-FAST
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/pi0_icon.jpg
+      :img-alt: π₀-FAST 模型
+      :link: embodied/pi0_fast
+      :link-type: doc
+
+      在 LIBERO-Long 上运行 LeRobot π₀-FAST 确定性评测与 token-level GRPO 微调。
+
+   .. grid-item-card:: Psi0
+      :img-top: https://raw.githubusercontent.com/physical-superintelligence-lab/Psi0/a32e57a3fabb8590c80677f9cd3d1fc3db60eb06/assets/media/arch.png
+      :img-alt: Psi0 模型架构
+      :link: embodied/psi0
+      :link-type: doc
+
+      在 SIMPLE 人形机器人操作任务上用 PPO 训练 Psi0。
+
+   .. grid-item-card:: StarVLA
+      :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/starvla.png
+      :img-alt: StarVLA 模型
+      :link: embodied/starvla
+      :link-type: doc
+
+      在 LIBERO 基准上用 GRPO 微调 StarVLA 模型。
 
 .. toctree::
    :hidden:
    :maxdepth: 2
 
-   MLP <embodied/mlp>
-   π₀ / π₀.₅ <embodied/pi0>
-   GR00T <embodied/gr00t>
-   Dexbotic <embodied/dexbotic>
-   StarVLA <embodied/starvla>
-   MolmoAct2 <embodied/molmoact2>
-   Lingbot-VLA <embodied/lingbotvla>
-   Evo-1 <embodied/evo1>
    ABot-M0 <embodied/abot_m0>
+   Dexbotic <embodied/dexbotic>
+   Evo-1 <embodied/evo1>
+   GR00T <embodied/gr00t>
+   LingbotVLA <embodied/lingbotvla_index>
+   MLP <embodied/mlp>
+   MolmoAct2（仅评测） <embodied/molmoact2>
+   OpenPI <embodied/openpi_index>
+   OpenVLA-OFT <embodied/openvla_oft>
+   π₀-FAST <embodied/pi0_fast>
+   Psi0 <embodied/psi0>
+   StarVLA <embodied/starvla>

@@ -2,8 +2,8 @@ env_type: frankasim
 gym_id: SemiTaksT1PickCubeVision-v0
 obs_mode: rgb
 image_key: images
-camera: left_eye_camera
-extra_camera: right_wrist_camera
+camera: left_eye
+extra_camera: wrist
 task_prompt: Put the cube into the blue box.
 max_episode_steps: 100
 

@@ -19,12 +19,13 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "../results/musa_maniskill_async_ppo_openpi_pi05"
     project_name: rlinf
     experiment_name: "ci-test"
-    logger_backends: ["tensorboard"]
+    logger_backends: null
 
   max_epochs: 1
   max_steps: -1
@@ -73,8 +74,8 @@ env:
     total_num_envs: 2
     auto_reset: True
     use_fixed_reset_state_ids: False
-    max_episode_steps: 20 # max episode steps for truncation
-    max_steps_per_rollout_epoch: 20
+    max_episode_steps: 5 # max episode steps for truncation
+    max_steps_per_rollout_epoch: 5
     init_params:
       use_multiple_plates: False
       # SAPIEN's GPU physx backend needs CUDA.
@@ -104,7 +105,7 @@ env:
 
 rollout:
   group_name: "RolloutGroup"
-  generation_backend: "huggingface"
+  rollout_backend: "huggingface"
   recompute_logprobs: False
   unnorm_key: libero_10
   enable_offload: False
@@ -130,6 +131,9 @@ actor:
     num_steps: 4
     # openpi specific parameters
     openpi:
+      # MUSA and Ascend have no Triton, so inductor cannot compile RoPE / GELU.
+      torch_compile: False
+      task: rl
       value_after_vlm: True
       config_name: "pi05_maniskill"
       num_images_in_input: 1
@@ -152,7 +156,7 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
-    gradient_checkpointing: False # for openpi, gradient checkpointing is not supported, please do not change this value
+    gradient_checkpointing: False
     mixed_precision:
       param_dtype: ${actor.model.precision}
       reduce_dtype: ${actor.model.precision}

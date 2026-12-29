@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -342,7 +341,7 @@ class _VRActionSource:
 
 def main() -> None:
     from rlinf.data.storage.lerobot.writer import LeRobotDatasetWriter
-    from rlinf.envs.frankasim.semi_taks_t1_pickcube_env import SemiTaksT1PickCubeEnv
+    from rlinf.envs.sim.frankasim.semi_taks_t1_pickcube_env import SemiTaksT1PickCubeEnv
 
     parser = argparse.ArgumentParser(
         description="采集 Semi-Taks-T1 将 cube 放入桌面目标框的 LeRobot 数据。"
@@ -399,12 +398,6 @@ def main() -> None:
             vr_source.start()
         sdk_ik = _SdkRightArmIK(args.taks_sdk_path)
         writer = LeRobotDatasetWriter()
-        from lerobot.utils.constants import HF_LEROBOT_HOME
-
-        dataset_root = HF_LEROBOT_HOME / args.repo_id
-        if dataset_root.exists():
-            shutil.rmtree(dataset_root)
-            print(f"已删除旧数据集: {dataset_root}")
         writer.create(
             repo_id=args.repo_id,
             robot_type="semi_taks_t1",

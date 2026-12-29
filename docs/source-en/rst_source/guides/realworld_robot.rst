@@ -1,13 +1,17 @@
-Real-World Robot Training Launch
-=================================
+Multi-Node Robot Launch
+=======================
 
-This page explains how to connect **multiple Franka robots** and a **GPU training
-node** to one Ray cluster, configure YAML, and start real-world RL training.
+This page explains how to connect **any real-world robot control node** (Franka, Dual Franka, YAM, DOS-W1, SO-101, and others) and a **GPU training node** to one Ray cluster, configure YAML placement, and start real-world training or evaluation. The YAML examples below use Franka as the concrete worked example.
 
-For full hardware setup, dependencies, data collection, and task details, see:
+.. note::
+
+   Single-node setups auto-start Ray and do not need ``RLINF_NODE_RANK`` or ``ray start``; use this guide when connecting multiple nodes.
+
+For full hardware setup, dependencies, data collection, and platform-specific details, see :doc:`../examples/real_world_index` and the Franka worked examples:
 
 - :doc:`../examples/embodied/franka` — standard RealSense + Franka gripper workflow
 - :doc:`../examples/embodied/franka_zed_robotiq` — ZED camera + Robotiq gripper on split nodes
+- :doc:`../examples/embodied/franka_orbbec` — Orbbec camera with aligned depth
 
 For ``RLINF_NODE_RANK``, ``ray start``, and code sync, see :doc:`multi_node`.
 For ``node_groups`` / ``component_placement`` semantics, see :doc:`hetero`.
@@ -30,14 +34,13 @@ Real-world training usually follows **one GPU training node + N robot control no
      - Runs ``actor``, ``rollout`` (and optional ``reward``); **only this node** runs the training entry script
    * - **1 … N**
      - Robot control
-     - Runs ``env`` workers and ``FrankaController``; one control-node rank per arm (see example docs for shared control nodes)
+     - Runs ``env`` workers and the robot hardware parts; typically one control-node rank per robot (see platform guides for shared control nodes)
 
-All nodes must be on the **same LAN** (or overlay network; see :doc:`cloud_edge`), and
-``cluster.num_nodes`` must match the number of nodes joined to Ray.
+All nodes must be on the **same LAN** (or overlay network; see :doc:`cloud_edge`), and ``cluster.num_nodes`` must match the number of nodes joined to Ray.
 
 .. important::
 
-   - Control nodes need Franka dependencies (ROS, libfranka, etc.); see :doc:`../examples/embodied/franka`.
+   - Control nodes need the robot-specific driver environment (for Franka, Franky with bundled libfranka by default; see :doc:`../examples/real_world_index`).
    - Ray freezes Python and env vars at ``ray start``; install dependencies on **each node** first.
    - Use ``ray_utils/realworld/setup_before_ray.sh`` to align per-node env before ``ray start``.
 
@@ -48,22 +51,14 @@ Connect robot nodes to the Ray cluster
 Step 1: Prepare the environment on each node
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-On **every node**, before ``ray start``:
+On **every node**, activate the virtual environment and export its rank before ``ray start`` (or edit and ``source ray_utils/realworld/setup_before_ray.sh`` to do both in one step):
 
 .. code-block:: bash
 
-   # Recommended: source and edit the repo script on each machine
-   source ray_utils/realworld/setup_before_ray.sh
-
+   source .venv/bin/activate
    export RLINF_NODE_RANK=<0..N-1>          # unique; GPU node is usually 0
    # If multiple NICs, pin the reachable interface, e.g.:
    # export RLINF_COMM_NET_DEVICES=eth0
-
-On control nodes, also source the ROS / Franka workspace if not in ``setup_before_ray.sh``:
-
-.. code-block:: bash
-
-   source <your_catkin_ws>/devel/setup.bash
 
 Step 2: Start Ray
 ~~~~~~~~~~~~~~~~~
@@ -176,9 +171,11 @@ set camera/gripper types and ``controller_node_rank`` in ``hardware.configs``.
 Field details and collection examples are in :doc:`../examples/embodied/franka_zed_robotiq`.
 
 For training, place ``env`` on the Franka node group so that it receives the
-Franka hardware configuration.  The hardware config's ``node_rank: 0`` keeps
-the env worker on the GPU node for camera capture, while
-``controller_node_rank: 1`` pins ``FrankaController`` to the NUC:
+Franka hardware configuration. The hardware config's ``node_rank: 0`` keeps the
+env worker on the GPU node for camera capture, while ``controller_node_rank: 1``
+places the arm and its end effector on the NUC. They are separate parts with
+separate connections, and both follow that rank because both are wired to the
+same machine:
 
 .. code-block:: yaml
 
@@ -281,7 +278,7 @@ the identifier variable ``ROBOT_IP``, and every field is read from its variable:
 In this mode every variable you set must provide the same number of
 comma-separated values as ``ROBOT_IP``; a mismatch aborts enumeration with an
 explicit error. Other robot types use their own identifier field
-(``GimArm`` → ``CAN_INTERFACE``, ``DOSW1`` → ``ROBOT_URL``).
+(GimArm → ``CAN_INTERFACE``, DOS-W1 → ``ROBOT_URL``).
 
 
 Launch real-world training
@@ -298,23 +295,23 @@ below (see :doc:`multi_node`, Step 3: Enable code sync).
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async
+   rlinf train realworld_peginsertion_rlpd_cnn_async
 
 **Dual-arm parallel training:**
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_rlpd_cnn_async_2arms
+   rlinf train realworld_peginsertion_rlpd_cnn_async_2arms
 
 **Other tasks (replace the config name as needed):**
 
 .. code-block:: bash
 
    # Charger task
-   bash examples/embodiment/run_realworld_async.sh realworld_charger_sac_cnn_async
+   rlinf train realworld_charger_sac_cnn_async
 
    # Async PPO
-   bash examples/embodiment/run_realworld_async.sh realworld_peginsertion_async_ppo_cnn
+   rlinf train realworld_peginsertion_async_ppo_cnn
 
 ``<config_name>`` maps to ``examples/embodiment/config/<config_name>.yaml``; you can pass a custom name.
 
@@ -322,6 +319,6 @@ below (see :doc:`multi_node`, Step 3: Enable code sync).
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_realworld_async.sh realworld_dummy_franka_sac_cnn
+   rlinf train --async realworld_dummy_franka_sac_cnn
 
 Verify cameras on control nodes and Ray/placement on the head with the dummy config before full training; see :doc:`../examples/embodied/franka` for the full checklist.

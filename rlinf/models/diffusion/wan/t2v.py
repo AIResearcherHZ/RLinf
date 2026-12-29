@@ -28,22 +28,22 @@ class Wan22T2VModel(Wan22Model):
     def obs_processor(self, env_obs: Any) -> tuple[list[str], dict[str, Any]]:
         return prompt_list(env_obs["task_descriptions"]), {}
 
-    def nft_forward(
+    def _velocity_forward(
         self,
         forward_inputs: dict[str, torch.Tensor],
-        nft_inputs: dict[str, torch.Tensor],
+        state_inputs: dict[str, torch.Tensor],
         **kwargs,
     ) -> dict[str, Any]:
         del kwargs
-        nft_batch = self._prepare_nft_forward_inputs(
+        state_batch = self._prepare_velocity_forward_inputs(
             forward_inputs,
-            nft_inputs,
+            state_inputs,
         )
         v_theta = self._transformer_forward(
-            nft_batch["model_x_t"],
-            nft_batch["timesteps"],
-            nft_batch["prompt_embeds"],
-            nft_batch["negative_prompt_embeds"],
+            state_batch["model_x_t"],
+            state_batch["timesteps"],
+            state_batch["prompt_embeds"],
+            state_batch["negative_prompt_embeds"],
             self.config.guidance_scale,
         )
         v_theta = v_theta.movedim(2, 1)
@@ -60,6 +60,7 @@ class Wan22T2VModel(Wan22Model):
         num_steps: int,
         generator=None,
         latents=None,
+        return_art_trajectory: bool = False,
     ):
         del conditions
         device = prompt_embeds.device
@@ -83,7 +84,10 @@ class Wan22T2VModel(Wan22Model):
             latents=latents,
         )
         self.pipeline._num_timesteps = len(timesteps)
+        art_states = []
         for t in timesteps:
+            if return_art_trajectory:
+                art_states.append(latents.detach())
             model_latents = latents.to(dtype=model_dtype)
             timestep = self._scheduler_to_model_timesteps(
                 t.expand(latents.shape[0]),
@@ -110,7 +114,7 @@ class Wan22T2VModel(Wan22Model):
         if self.config.offload_auxiliary_modules:
             self.pipeline.vae.to(device="cpu")
             torch.cuda.empty_cache()
-        return images, latents, {}
+        return images, latents, self._art_trajectory_info(art_states, timesteps)
 
     def _transformer_forward(
         self,
